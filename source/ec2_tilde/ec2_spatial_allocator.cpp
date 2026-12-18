@@ -485,10 +485,10 @@ bool SpatialAllocator::isChannelAllowed(int ch) const {
          mParams.channelList.end();
 }
 
-float SpatialAllocator::evaluateTrajectory(float time) {
-  // Compute phase based on rate and time
-  float phase = mParams.trajOffset + mParams.trajRate * time;
-  phase = std::fmod(phase, 1.0f);  // Wrap to [0, 1]
+float SpatialAllocator::evaluateTrajectory(double time) {
+  // Compute phase based on rate and time (in double: time grows without bound)
+  float phase = static_cast<float>(
+      std::fmod(mParams.trajOffset + mParams.trajRate * time, 1.0));  // Wrap to [0, 1]
 
   float pos = 0.0f;
 

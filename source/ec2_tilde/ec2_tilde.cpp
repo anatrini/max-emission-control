@@ -305,7 +305,7 @@ void ec2_lfo6polarity(t_ec2* x, long v);
 void ec2_lfo6duty(t_ec2* x, double v);
 
 // Spatial allocation attributes (use setter functions)
-void ec2_allocmode(t_ec2* x, long v);
+t_max_err ec2_allocmode_setter(t_ec2* x, void* attr, long argc, t_atom* argv);
 void ec2_fixedchan(t_ec2* x, long v);
 void ec2_rrstep(t_ec2* x, long v);
 void ec2_randspread(t_ec2* x, double v);
@@ -470,8 +470,9 @@ extern "C" void ext_main(void* r) {
   CLASS_ATTR_STYLE_LABEL(c, "mc", 0, "onoff", "Multichannel mode (set at creation only)");
   CLASS_ATTR_SAVE(c, "mc", 0);
 
-  // Spatial allocation mode attribute (structural - set at creation)
+  // Spatial allocation mode attribute (set at creation or at runtime via setter)
   CLASS_ATTR_LONG(c, "allocmode", 0, t_ec2, alloc_mode);
+  CLASS_ATTR_ACCESSORS(c, "allocmode", nullptr, ec2_allocmode_setter);
   CLASS_ATTR_FILTER_CLIP(c, "allocmode", 0, 7);
   CLASS_ATTR_LABEL(c, "allocmode", 0, "Spatial allocation mode (0-7)");
   CLASS_ATTR_SAVE(c, "allocmode", 0);
@@ -766,7 +767,7 @@ void ec2_get_all_parameters(t_ec2* x, std::vector<ec2::ParameterInfo>& params) {
   params.push_back({"filterfreq_dev", "Deviations", x->filterfreq_dev, 0.0, 12000.0, "Filter freq deviation (Hz)", false});
   params.push_back({"resonance_dev", "Deviations", x->resonance_dev, 0.0, 0.5, "Resonance deviation", false});
   params.push_back({"scanstart_dev", "Deviations", x->scanstart_dev, 0.0, 0.5, "Scan start deviation", false});
-  params.push_back({"scanrange_dev", "Deviations", x->scanrange_dev, 0.0, 1.0, "Scan range deviation", false});
+  params.push_back({"scanrange_dev", "Deviations", x->scanrange_dev, 0.0, 0.5, "Scan range deviation", false});
   params.push_back({"scanspeed_dev", "Deviations", x->scanspeed_dev, 0.0, 16.0, "Scan speed deviation", false});
 
   // Spatial Allocation
@@ -1144,7 +1145,7 @@ void ec2_playback_dev(t_ec2* x, double v) {
 }
 
 void ec2_duration_dev(t_ec2* x, double v) {
-  x->duration_dev = std::max(0.0, std::min(500.0, v));
+  x->duration_dev = std::max(0.0, std::min(5000.0, v));
   x->params_dirty = true;
   if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
   ec2_refresh_param_window(x);
@@ -1165,14 +1166,14 @@ void ec2_pan_dev(t_ec2* x, double v) {
 }
 
 void ec2_amp_dev(t_ec2* x, double v) {
-  x->amp_dev = std::max(0.0, std::min(0.5, v));
+  x->amp_dev = std::max(0.0, std::min(24.0, v));
   x->params_dirty = true;
   if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
   ec2_refresh_param_window(x);
 }
 
 void ec2_filterfreq_dev(t_ec2* x, double v) {
-  x->filterfreq_dev = std::max(0.0, std::min(11000.0, v));
+  x->filterfreq_dev = std::max(0.0, std::min(12000.0, v));
   x->params_dirty = true;
   if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
   ec2_refresh_param_window(x);
@@ -1544,6 +1545,9 @@ void ec2_lfo_map(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
 
     std::string param_name = msg.substr(to_pos + 4);  // After "_to_"
 
+    // "amp" is the parameter message name, but the engine routes it as "amplitude"
+    if (param_name == "amp") param_name = "amplitude";
+
     // Require depth value
     if (argc < 1) {
       object_error((t_object*)x, "%s requires depth value (0.0-1.0)", msg.c_str());
@@ -1660,6 +1664,21 @@ void ec2_lfo_map(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
 // SPATIAL ALLOCATION PARAMETERS (9 total - real-time messages)
 // ==================================================================
 
+// Attribute setter: without it a runtime change of allocmode would not mark
+// the parameters dirty and would reach the engine only with the next message
+t_max_err ec2_allocmode_setter(t_ec2* x, void* attr, long argc, t_atom* argv) {
+  if (!x || !x->engine) return MAX_ERR_NONE;
+
+  if (argc && argv) {
+    x->alloc_mode = std::max(0L, std::min(7L, static_cast<long>(atom_getlong(argv))));
+    x->params_dirty = true;
+    // osc_outlet does not exist yet while attributes are processed in ec2_new
+    if (!x->suppress_osc_output && x->osc_outlet) ec2_send_osc_bundle(x);
+    ec2_refresh_param_window(x);
+  }
+  return MAX_ERR_NONE;
+}
+
 void ec2_fixedchan(t_ec2* x, long v) {
   x->fixed_channel = std::max(1L, std::min(16L, v));  // User-facing: 1-16
   x->params_dirty = true;
@@ -1769,6 +1788,7 @@ void ec2_weights(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
   x->channel_weights->clear();
 
   if (argc == 0) {
+    x->params_dirty = true;  // Empty list resets to uniform weights
     if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
     return;
   }
@@ -1785,6 +1805,8 @@ void ec2_weights(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
     for (size_t i = 0; i < x->channel_weights->size(); i++) {
       (*x->channel_weights)[i] /= sum;
     }
+  } else {
+    x->channel_weights->clear();  // All-zero list: fall back to uniform weights
   }
 
   x->params_dirty = true;
@@ -1902,6 +1924,12 @@ void ec2_osc_handler(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
       return;
     }
 
+    // Weights list: /weights w1 w2 ... (same handler as the "weights" message)
+    if (msg == "/weights") {
+      ec2_weights(x, s, argc, argv);
+      return;
+    }
+
     // Standard parameter messages
     std::string param_name = msg.substr(1);  // Skip '/'
     if (argc > 0) {
@@ -1976,6 +2004,13 @@ void ec2_update_engine_params(t_ec2* x) {
   params.spatial.mode = static_cast<ec2::AllocationMode>(x->alloc_mode);
   params.spatial.numChannels = x->outputs;  // CRITICAL: Set number of output channels!
 
+  // Restrict allocation to the channels that actually exist
+  // (SpatialParameters' default channel list covers all MAX_AUDIO_OUTS channels)
+  params.spatial.channelList.resize(x->outputs);
+  for (int i = 0; i < x->outputs; ++i) {
+    params.spatial.channelList[i] = i;
+  }
+
   // Apply LFO modulation to spatial parameters
   // For int params: modulated_value = base_value + (int)(lfo_mod * range)
   // For float params: modulated_value = base_value * (1.0 + lfo_mod)
@@ -1994,7 +2029,10 @@ void ec2_update_engine_params(t_ec2* x) {
   double trajdepth_mod = ec2_get_lfo_modulation(x, "trajdepth");
 
   // Convert from 1-based (user-facing) to 0-based (engine internal)
+  // Clamp to the last existing channel (fixedchan > @outputs would otherwise be silent)
   params.spatial.fixedChannel = (x->fixed_channel - 1) + static_cast<int>(fixedchan_mod * x->outputs);
+  params.spatial.fixedChannel = std::max(0, std::min(static_cast<int>(x->outputs) - 1,
+                                                     params.spatial.fixedChannel));
   params.spatial.roundRobinStep = x->rr_step + static_cast<int>(rrstep_mod * 16);
 
   // Select spread based on allocation mode: mode 2 uses randspread, mode 3 uses randspread_weighted
@@ -2032,9 +2070,10 @@ void ec2_update_engine_params(t_ec2* x) {
   params.spatial.pendulumDecay = x->pendulum_decay;
 
   // Weighted mode: transfer channel weights if specified
+  // Channels not named in the list get weight 0 (not the uniform default)
   if (!x->channel_weights->empty()) {
-    for (size_t i = 0; i < x->channel_weights->size() && i < params.spatial.weights.size(); i++) {
-      params.spatial.weights[i] = (*x->channel_weights)[i];
+    for (size_t i = 0; i < params.spatial.weights.size(); i++) {
+      params.spatial.weights[i] = (i < x->channel_weights->size()) ? (*x->channel_weights)[i] : 0.0f;
     }
   }
 

@@ -151,10 +151,15 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
   if (!currentBuffer || currentBuffer->size == 0) {
     // Fallback to base soundFile if modulated index has no buffer
     currentBuffer = getAudioBuffer(mParams.soundFile);
-    if (!currentBuffer || currentBuffer->size == 0) {
-      return;  // No audio to process
-    }
     modulatedSoundFile = mParams.soundFile;  // Use fallback
+    if (!currentBuffer || currentBuffer->size == 0) {
+      // Base slot empty too: fall back to slot 0 (only slot 0 is loaded until polybuffer~ support)
+      currentBuffer = getAudioBuffer(0);
+      modulatedSoundFile = 0;
+      if (!currentBuffer || currentBuffer->size == 0) {
+        return;  // No audio to process
+      }
+    }
   }
 
   // Apply modulation and deviation to scan parameters
@@ -329,8 +334,9 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
         grainParams.resonance = modulatedResonance;
         grainParams.activeVoiceCount = &mActiveVoiceCount;
 
-        grainParams.useMultichannelGains = (mParams.spatial.mode != AllocationMode::FIXED &&
-                                            mParams.spatial.numChannels > 2);
+        // Multichannel gains for every allocation mode (FIXED routes to fixedchan)
+        // when there are > 2 channels; mono/stereo always use legacy panning
+        grainParams.useMultichannelGains = (mParams.spatial.numChannels > 2);
         grainParams.channelGains = panning.gains;
 
         grain->configure(grainParams, mSampleRate);
@@ -340,7 +346,7 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
     }
 
     // Advance grain emission time
-    mGrainEmissionTime += 1.0f / mSampleRate;
+    mGrainEmissionTime += 1.0 / mSampleRate;
   }
 
   // Process all active voices (batch processing for efficiency)
@@ -419,13 +425,14 @@ float GranularEngine::applyDeviation(float baseValue, float deviation,
 
 float GranularEngine::getScanPosition() const {
   // Get current buffer to determine frame count for normalization
+  // (mPrevSoundFile = slot actually played, after LFO modulation and fallback)
   // Bounds check to prevent crash
-  if (mAudioBuffers.empty() || mParams.soundFile < 0 ||
-      static_cast<size_t>(mParams.soundFile) >= mAudioBuffers.size()) {
+  if (mAudioBuffers.empty() || mPrevSoundFile < 0 ||
+      static_cast<size_t>(mPrevSoundFile) >= mAudioBuffers.size()) {
     return 0.0f;
   }
 
-  auto buffer = mAudioBuffers[mParams.soundFile];
+  auto buffer = mAudioBuffers[mPrevSoundFile];
   if (!buffer || buffer->frames == 0) {
     return 0.0f;
   }
@@ -440,11 +447,12 @@ float GranularEngine::getScanPosition() const {
 void GranularEngine::getGrainPositions(std::vector<float>& positions, int maxCount,
                                        float& minPos, float& maxPos) const {
   // Get current buffer frame count for normalization
+  // (mPrevSoundFile = slot actually played, after LFO modulation and fallback)
   // Bounds check to prevent crash
   float bufferFrames = 0.0f;
-  if (!mAudioBuffers.empty() && mParams.soundFile >= 0 &&
-      static_cast<size_t>(mParams.soundFile) < mAudioBuffers.size()) {
-    auto buffer = mAudioBuffers[mParams.soundFile];
+  if (!mAudioBuffers.empty() && mPrevSoundFile >= 0 &&
+      static_cast<size_t>(mPrevSoundFile) < mAudioBuffers.size()) {
+    auto buffer = mAudioBuffers[mPrevSoundFile];
     if (buffer && buffer->frames > 0) {
       bufferFrames = static_cast<float>(buffer->frames);
     }

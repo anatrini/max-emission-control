@@ -243,7 +243,8 @@ private:
   std::atomic<int> mActiveVoiceCount{0};
   int mGrainCounter = 0;                // Monotonically incrementing ID per emitted grain
   int mCurrentStreamId = 0;             // Cycles 0..streams-1 for per-stream routing
-  float mGrainEmissionTime = 0.0f;      // Track time for spatial allocator
+  double mGrainEmissionTime = 0.0;      // Track time for spatial allocator (double: a float
+                                        // accumulator stops advancing after a few minutes)
 
   // LFO system (Phase 9)
   LFO mLFOs[MAX_LFOS];

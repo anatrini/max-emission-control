@@ -54,7 +54,7 @@ enum class TieBreakMode {
  * Grain metadata for allocation decisions
  */
 struct GrainMetadata {
-  float emissionTime;       // Time of grain emission (seconds)
+  double emissionTime;      // Time of grain emission (seconds)
   float pitch;              // Grain pitch (Hz or MIDI note)
   float spectralCentroid;   // Spectral centroid (Hz)
   int streamId;             // Stream identifier
@@ -251,7 +251,7 @@ private:
   bool isChannelAllowed(int ch) const;
 
   // Helper: evaluate trajectory at given time
-  float evaluateTrajectory(float time);
+  float evaluateTrajectory(double time);
 };
 
 }  // namespace ec2
