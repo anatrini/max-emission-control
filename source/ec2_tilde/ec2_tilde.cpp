@@ -208,6 +208,7 @@ void ec2_free(t_ec2* x);
 void ec2_assist(t_ec2* x, void* b, long m, long a, char* s);
 void ec2_dblclick(t_ec2* x);
 void ec2_showbuffer(t_ec2* x);
+void ec2_clear(t_ec2* x);
 t_max_err ec2_notify(t_ec2* x, t_symbol* s, t_symbol* msg, void* sender, void* data);
 void ec2_dsp64(t_ec2* x, t_object* dsp64, short* count, double samplerate, long maxvectorsize, long flags);
 void ec2_perform64(t_ec2* x, t_object* dsp64, double** ins, long numins, double** outs, long numouts, long sampleframes, long flags, void* userparam);
@@ -365,6 +366,7 @@ extern "C" void ext_main(void* r) {
   class_addmethod(c, (method)ec2_assist, "assist", A_CANT, 0);
   class_addmethod(c, (method)ec2_dblclick, "dblclick", A_CANT, 0);
   class_addmethod(c, (method)ec2_showbuffer, "showbuffer", A_NOTHING, 0);
+  class_addmethod(c, (method)ec2_clear, "clear", A_NOTHING, 0);
   class_addmethod(c, (method)ec2_notify, "notify", A_CANT, 0);
 
   // Basic synthesis parameters (float messages)
@@ -789,34 +791,34 @@ void ec2_get_all_parameters(t_ec2* x, std::vector<ec2::ParameterInfo>& params) {
   params.push_back({"pendulum_decay", "Allocation", x->pendulum_decay, 0.0, 1.0, "Pendulum decay", false});
 
   // LFOs
-  params.push_back({"lfo1shape", "LFO1", (double)x->lfo1_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo1shape", "LFO1", (double)x->lfo1_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo1rate", "LFO1", x->lfo1_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo1polarity", "LFO1", (double)x->lfo1_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo1polarity", "LFO1", (double)x->lfo1_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo1duty", "LFO1", x->lfo1_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo2shape", "LFO2", (double)x->lfo2_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo2shape", "LFO2", (double)x->lfo2_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo2rate", "LFO2", x->lfo2_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo2polarity", "LFO2", (double)x->lfo2_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo2polarity", "LFO2", (double)x->lfo2_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo2duty", "LFO2", x->lfo2_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo3shape", "LFO3", (double)x->lfo3_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo3shape", "LFO3", (double)x->lfo3_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo3rate", "LFO3", x->lfo3_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo3polarity", "LFO3", (double)x->lfo3_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo3polarity", "LFO3", (double)x->lfo3_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo3duty", "LFO3", x->lfo3_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo4shape", "LFO4", (double)x->lfo4_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo4shape", "LFO4", (double)x->lfo4_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo4rate", "LFO4", x->lfo4_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo4polarity", "LFO4", (double)x->lfo4_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo4polarity", "LFO4", (double)x->lfo4_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo4duty", "LFO4", x->lfo4_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo5shape", "LFO5", (double)x->lfo5_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo5shape", "LFO5", (double)x->lfo5_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo5rate", "LFO5", x->lfo5_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo5polarity", "LFO5", (double)x->lfo5_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo5polarity", "LFO5", (double)x->lfo5_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo5duty", "LFO5", x->lfo5_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo6shape", "LFO6", (double)x->lfo6_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo6shape", "LFO6", (double)x->lfo6_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo6rate", "LFO6", x->lfo6_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo6polarity", "LFO6", (double)x->lfo6_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo6polarity", "LFO6", (double)x->lfo6_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo6duty", "LFO6", x->lfo6_duty, 0.0, 1.0, "Duty cycle", false});
 
   // Buffer information
@@ -861,6 +863,12 @@ void ec2_showbuffer(t_ec2* x) {
   }
 
   object_free(buf_ref);
+}
+
+// Stop all active grains immediately. Deferred to the audio thread
+// (the voice pool must not be modified from the message thread)
+void ec2_clear(t_ec2* x) {
+  if (x->engine) x->engine->requestStopAllGrains();
 }
 
 t_max_err ec2_notify(t_ec2* x, t_symbol* s, t_symbol* msg, void* sender, void* data) {
@@ -1936,6 +1944,11 @@ void ec2_osc_handler(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
       double value = atom_getfloat(&argv[0]);
       ec2_handle_osc_parameter(x, param_name, value);
     }
+  } else if (s && argc > 0) {
+    // Parameter names without slash and without a dedicated method (e.g. "lfo1rate 2",
+    // as sent by the parameter window): same routing as the OSC form.
+    // Unknown names are ignored by ec2_handle_osc_parameter.
+    ec2_handle_osc_parameter(x, s->s_name, atom_getfloat(&argv[0]));
   }
 }
 

@@ -169,8 +169,9 @@ PanningVector SpatialAllocator::allocateRandom(const GrainMetadata& grain) {
     mActiveCount[chL]++;
     mActiveCount[chR]++;
   } else {
-    // Hard assignment
-    int idx = static_cast<int>(std::round(targetChannel));
+    // Hard assignment (floor: targetChannel is in [0, size), round would halve
+    // the first channel's probability and give 1.5x to the last one)
+    int idx = static_cast<int>(std::floor(targetChannel));
     idx = std::clamp(idx, 0, static_cast<int>(mParams.channelList.size()) - 1);
     int ch = mParams.channelList[idx];
 
@@ -316,15 +317,19 @@ PanningVector SpatialAllocator::allocatePitchmap(const GrainMetadata& grain) {
   float pitch = grain.pitch;
   float u;
 
+  // pitchMin == pitchMax would divide by zero (NaN → invalid channel index):
+  // map to the middle of the array, as allocateDistance does.
+  // pitchMin > pitchMax stays valid (inverted mapping).
   if (mParams.pitchLogCurve) {
     // Logarithmic mapping
     float logPitch = std::log2(std::max(pitch, 1.0f));
     float logMin = std::log2(mParams.pitchMin);
     float logMax = std::log2(mParams.pitchMax);
-    u = (logPitch - logMin) / (logMax - logMin);
+    u = (logMax != logMin) ? (logPitch - logMin) / (logMax - logMin) : 0.5f;
   } else {
     // Linear mapping
-    u = (pitch - mParams.pitchMin) / (mParams.pitchMax - mParams.pitchMin);
+    u = (mParams.pitchMax != mParams.pitchMin)
+        ? (pitch - mParams.pitchMin) / (mParams.pitchMax - mParams.pitchMin) : 0.5f;
   }
 
   u = std::clamp(u, 0.0f, 1.0f);

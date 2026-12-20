@@ -102,6 +102,11 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
     }
   }
 
+  // Stop all grains if requested from another thread ("clear" message)
+  if (mStopAllPending.exchange(false, std::memory_order_acq_rel)) {
+    stopAllGrains();
+  }
+
   // Process LFOs for the entire buffer duration (FIX: advance by numFrames, not 1)
   processLFOs(numFrames);
 
@@ -291,8 +296,6 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
           grainPlaybackRate = applyModulation(mParams.playbackRate, mParams.modPlaybackRate, -32.0f, 32.0f);
         }
 
-        metadata.pitch = grainPlaybackRate * 440.0f;
-        metadata.spectralCentroid = mParams.filterFreq;
         // Assign stream ID and advance the cyclic counter (0..streams-1).
         // SYNCHRONOUS: cycles through N stream IDs at N× rate.
         // ASYNCHRONOUS: multiple triggers per frame each get the next ID.
@@ -300,9 +303,6 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
         metadata.streamId = mCurrentStreamId;
         mCurrentStreamId = (mCurrentStreamId + 1) % std::max(1, modulatedStreams);
         metadata.grainIndex = mGrainCounter++;
-
-        // Get spatial allocation (multichannel panning gains)
-        PanningVector panning = mSpatialAllocator.allocate(metadata);
 
         // Apply modulation to other parameters (Phase 9)
         float modulatedDuration = applyModulation(mParams.grainDuration, mParams.modGrainDuration, 1.0f, 10000.0f);
@@ -320,6 +320,13 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
         modulatedAmplitude = applyDeviation(modulatedAmplitude, mParams.amplitudeDeviation, -180.0f, 48.0f);
         modulatedFilterFreq = applyDeviation(modulatedFilterFreq, mParams.filterFreqDeviation, 20.0f, 24000.0f);
         modulatedResonance = applyDeviation(modulatedResonance, mParams.resonanceDeviation, 0.0f, 1.0f);
+
+        // Get spatial allocation (multichannel panning gains) from the grain's actual
+        // values, after LFO modulation and deviation: pitch-map (mode 5) uses |playback|
+        // so reversed grains map like forward ones, distance (mode 7) the grain's filter freq
+        metadata.pitch = std::abs(grainPlaybackRate) * 440.0f;
+        metadata.spectralCentroid = modulatedFilterFreq;
+        PanningVector panning = mSpatialAllocator.allocate(metadata);
 
         // Configure grain parameters
         GrainParameters grainParams;

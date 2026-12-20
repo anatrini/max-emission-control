@@ -169,9 +169,15 @@ public:
                          const float* playbackSignal);
 
   /**
-   * Stop all active grains
+   * Stop all active grains (audio thread only: the voice pool is not thread-safe)
    */
   void stopAllGrains();
+
+  /**
+   * Request stopAllGrains() from another thread (e.g. the Max "clear" message);
+   * it runs at the start of the next audio vector
+   */
+  void requestStopAllGrains() { mStopAllPending.store(true, std::memory_order_release); }
 
   /**
    * Get number of active voices
@@ -228,6 +234,9 @@ private:
   std::vector<std::shared_ptr<AudioBuffer<float>>> mPendingBuffers;
   std::atomic_flag mBufferLock = ATOMIC_FLAG_INIT;
   std::atomic<bool> mBufferUpdatePending{false};
+
+  // Deferred stop-all request: requestStopAllGrains (main thread) → processWithSignals (audio thread)
+  std::atomic<bool> mStopAllPending{false};
 
   float mSampleRate = DEFAULT_SAMPLE_RATE;
   float mCurrentScanIndex = 0.0f;
