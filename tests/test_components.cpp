@@ -18,6 +18,7 @@
 #include "ec2_spatial_allocator.h"
 #include "ec2_utility.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -818,6 +819,303 @@ TEST(test_spatial_distance_all_channels_valid) {
 }
 
 // ---------------------------------------------------------------------------
+// Multichannel allocation (1.0.6)
+// ---------------------------------------------------------------------------
+
+// Channel list as built by ec2_update_engine_params: 0..outputs-1
+static ec2::SpatialParameters makeSpatial(ec2::AllocationMode mode, int outputs) {
+  ec2::SpatialParameters params;
+  params.mode = mode;
+  params.numChannels = outputs;
+  params.channelList.resize(outputs);
+  for (int i = 0; i < outputs; ++i) params.channelList[i] = i;
+  return params;
+}
+
+static std::shared_ptr<ec2::AudioBuffer<float>> makeSineBuffer(int frames) {
+  auto buf = std::make_shared<ec2::AudioBuffer<float>>();
+  buf->frames = frames;
+  buf->channels = 1;
+  buf->size = frames;
+  buf->data = new float[frames];
+  for (int i = 0; i < frames; ++i) buf->data[i] = std::sin(i * 0.05f);
+  return buf;
+}
+
+// Run the engine and return the energy of each output channel
+static std::vector<double> runEngine(ec2::GranularEngine& engine, int outputs, int vectors) {
+  const int N = 512;
+  std::vector<std::vector<float>> bufs(outputs, std::vector<float>(N));
+  std::vector<float*> outs(outputs);
+  for (int ch = 0; ch < outputs; ++ch) outs[ch] = bufs[ch].data();
+
+  std::vector<double> energy(outputs, 0.0);
+  for (int v = 0; v < vectors; ++v) {
+    for (auto& b : bufs) std::fill(b.begin(), b.end(), 0.0f);
+    engine.process(outs.data(), outputs, N);
+    for (int ch = 0; ch < outputs; ++ch) {
+      for (float sample : bufs[ch]) energy[ch] += sample * sample;
+    }
+  }
+  return energy;
+}
+
+static int firstActiveChannel(const ec2::PanningVector& pv) {
+  for (int ch = 0; ch < ec2::MAX_AUDIO_OUTS; ++ch) {
+    if (pv.gains[ch] != 0.0f) return ch;
+  }
+  return -1;
+}
+
+TEST(test_engine_fixed_mode_uses_fixed_channel) {
+  ec2::GranularEngine engine(256);
+  engine.initialize(48000.0f);
+  engine.setAudioBuffer(makeSineBuffer(48000), 0);
+
+  ec2::SynthParameters p;
+  p.spatial = makeSpatial(ec2::AllocationMode::FIXED, 8);
+  p.spatial.fixedChannel = 4;
+  engine.updateParameters(p);
+
+  std::vector<double> energy = runEngine(engine, 8, 100);
+  for (int ch = 0; ch < 8; ++ch) {
+    if (ch == 4) EXPECT_TRUE(energy[ch] > 0.0);
+    else EXPECT_TRUE(energy[ch] == 0.0);
+  }
+  pass();
+}
+
+TEST(test_engine_empty_soundfile_slot_falls_back) {
+  ec2::GranularEngine engine(256);
+  engine.initialize(48000.0f);
+  engine.setAudioBuffer(makeSineBuffer(48000), 0);
+
+  ec2::SynthParameters p;
+  p.spatial = makeSpatial(ec2::AllocationMode::ROUNDROBIN, 2);
+  p.soundFile = 3;  // Nothing loaded here: slot 0 must be used
+  engine.updateParameters(p);
+
+  std::vector<double> energy = runEngine(engine, 2, 50);
+  EXPECT_TRUE(energy[0] > 0.0);
+
+  std::vector<float> positions;
+  float minPos = 0.0f, maxPos = 0.0f;
+  engine.getGrainPositions(positions, 32, minPos, maxPos);
+  EXPECT_TRUE(!positions.empty());
+  EXPECT_TRUE(engine.getScanPosition() > 0.0f);
+  pass();
+}
+
+TEST(test_engine_request_stop_all) {
+  ec2::GranularEngine engine(256);
+  engine.initialize(48000.0f);
+  engine.setAudioBuffer(makeSineBuffer(48000), 0);
+
+  ec2::SynthParameters p;
+  p.grainRate = 200.0f;
+  p.grainDuration = 1000.0f;
+  engine.updateParameters(p);
+  runEngine(engine, 2, 50);
+  EXPECT_TRUE(engine.getActiveVoiceCount() > 10);
+
+  p.intermittency = 1.0f;  // No new grains after the stop
+  engine.updateParameters(p);
+  engine.requestStopAllGrains();
+  runEngine(engine, 2, 1);
+  EXPECT_EQ(engine.getActiveVoiceCount(), 0);
+  pass();
+}
+
+TEST(test_engine_pitchmap_uses_absolute_playback) {
+  std::vector<double> energy[2];
+  for (int k = 0; k < 2; ++k) {
+    ec2::GranularEngine engine(256);
+    engine.initialize(48000.0f);
+    engine.setAudioBuffer(makeSineBuffer(48000), 0);
+    ec2::SynthParameters p;
+    p.playbackRate = k ? -2.0f : 2.0f;
+    p.spatial = makeSpatial(ec2::AllocationMode::PITCHMAP, 8);
+    engine.updateParameters(p);
+    energy[k] = runEngine(engine, 8, 100);
+  }
+  // Forward and reversed grains play on the same channels
+  for (int ch = 0; ch < 8; ++ch) {
+    EXPECT_TRUE((energy[0][ch] > 0.0) == (energy[1][ch] > 0.0));
+  }
+  EXPECT_TRUE(energy[1][0] == 0.0);
+  pass();
+}
+
+TEST(test_spatial_random_is_uniform) {
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(makeSpatial(ec2::AllocationMode::RANDOM, 8));
+
+  std::vector<int> hits(8, 0);
+  const int N = 80000;
+  for (int i = 0; i < N; ++i) {
+    int ch = firstActiveChannel(alloc.allocate(ec2::GrainMetadata{}));
+    EXPECT_TRUE(ch >= 0 && ch < 8);
+    ++hits[ch];
+  }
+  for (int ch = 0; ch < 8; ++ch) EXPECT_NEAR(hits[ch] / (double)N, 0.125, 0.01);
+  pass();
+}
+
+TEST(test_spatial_weighted_correlation) {
+  ec2::SpatialParameters params = makeSpatial(ec2::AllocationMode::WEIGHTED, 4);
+  params.weights.fill(0.0f);
+  params.weights[0] = 3.0f;
+  params.weights[2] = 1.0f;
+
+  const int N = 80000;
+  const float corr[2] = {0.0f, 0.8f};
+  double repeats[2];
+  for (int k = 0; k < 2; ++k) {
+    ec2::SpatialAllocator alloc;
+    params.spatialCorr = corr[k];
+    alloc.updateParameters(params);
+    int previous = -1, repeated = 0, onFirst = 0;
+    for (int i = 0; i < N; ++i) {
+      int ch = firstActiveChannel(alloc.allocate(ec2::GrainMetadata{}));
+      EXPECT_TRUE(ch == 0 || ch == 2);  // Channels with weight 0 are never used
+      if (ch == previous) ++repeated;
+      if (ch == 0) ++onFirst;
+      previous = ch;
+    }
+    repeats[k] = repeated / (double)N;
+    EXPECT_NEAR(onFirst / (double)N, 0.75, 0.02);  // Weights hold with and without correlation
+  }
+  // P(repeat) = c + (1 - c) * (0.75^2 + 0.25^2)
+  EXPECT_NEAR(repeats[0], 0.625, 0.02);
+  EXPECT_NEAR(repeats[1], 0.925, 0.02);
+  pass();
+}
+
+TEST(test_spatial_weighted_correlation_leaves_muted_channel) {
+  ec2::SpatialParameters params = makeSpatial(ec2::AllocationMode::WEIGHTED, 4);
+  params.spatialCorr = 1.0f;
+  params.weights.fill(0.0f);
+  params.weights[1] = 1.0f;
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(params);
+  EXPECT_EQ(firstActiveChannel(alloc.allocate(ec2::GrainMetadata{})), 1);
+
+  // The previous channel is now muted: full correlation must not keep it
+  params.weights[1] = 0.0f;
+  params.weights[3] = 1.0f;
+  alloc.updateParameters(params);
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_EQ(firstActiveChannel(alloc.allocate(ec2::GrainMetadata{})), 3);
+  }
+  pass();
+}
+
+TEST(test_spatial_loadbalance_follows_released_grains) {
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(makeSpatial(ec2::AllocationMode::LOADBALANCE, 4));
+
+  // One grain per channel
+  std::vector<ec2::PanningVector> active;
+  for (int i = 0; i < 4; ++i) active.push_back(alloc.allocate(ec2::GrainMetadata{}));
+
+  // The channel whose grain finishes is the only one free: it must be chosen every time
+  for (int i = 0; i < 200; ++i) {
+    int k = (i * 3) % 4;
+    int freed = firstActiveChannel(active[k]);
+    alloc.releaseGrain(active[k].gains);
+    active[k] = alloc.allocate(ec2::GrainMetadata{});
+    EXPECT_EQ(firstActiveChannel(active[k]), freed);
+  }
+  pass();
+}
+
+TEST(test_voice_pool_releases_grains_to_allocator) {
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(makeSpatial(ec2::AllocationMode::LOADBALANCE, 4));
+  ec2::VoicePool pool(16);
+  std::atomic<int> counter{1};
+
+  // Grain k lasts 5 ms if k == 2, 1 s otherwise
+  int shortChannel = -1;
+  for (int k = 0; k < 4; ++k) {
+    ec2::PanningVector pv = alloc.allocate(ec2::GrainMetadata{});
+    if (k == 2) shortChannel = firstActiveChannel(pv);
+    ec2::GrainParameters p;
+    p.sourceBuffer = makeSineBuffer(96000);
+    p.currentIndex = 0.0f;
+    p.transposition = 1.0f;
+    p.durationMs = (k == 2) ? 5.0f : 1000.0f;
+    p.envelope = 0.5f;
+    p.pan = 0.0f;
+    p.amplitudeDb = 0.0f;
+    p.filterFreq = 1000.0f;
+    p.resonance = 0.0f;
+    p.activeVoiceCount = &counter;
+    p.useMultichannelGains = true;
+    p.channelGains = pv.gains;
+    pool.getFreeVoice()->configure(p, 48000.0f);
+  }
+
+  std::vector<std::vector<float>> bufs(4, std::vector<float>(512));
+  float* outs[4] = { bufs[0].data(), bufs[1].data(), bufs[2].data(), bufs[3].data() };
+  pool.processActiveVoices(outs, 4, 512, &alloc);
+  EXPECT_EQ(pool.getActiveVoiceCount(), 3);
+  EXPECT_EQ(firstActiveChannel(alloc.allocate(ec2::GrainMetadata{})), shortChannel);
+  pass();
+}
+
+TEST(test_spatial_pitchmap_equal_bounds) {
+  ec2::SpatialParameters params = makeSpatial(ec2::AllocationMode::PITCHMAP, 8);
+  params.pitchMin = params.pitchMax = 440.0f;
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(params);
+
+  ec2::GrainMetadata meta{};
+  meta.pitch = 440.0f;
+  ec2::PanningVector pv = alloc.allocate(meta);
+  for (int ch = 0; ch < ec2::MAX_AUDIO_OUTS; ++ch) {
+    EXPECT_TRUE(std::isfinite(pv.gains[ch]));
+    EXPECT_TRUE((pv.gains[ch] > 0.0f) == (ch == 3 || ch == 4));  // Middle of the array
+  }
+  pass();
+}
+
+TEST(test_engine_trajectory_moves_after_long_run) {
+  ec2::GranularEngine engine(256);
+  engine.initialize(48000.0f);
+  engine.setAudioBuffer(makeSineBuffer(48000), 0);
+
+  ec2::SynthParameters p;
+  p.grainDuration = 1.0f;
+  p.spatial = makeSpatial(ec2::AllocationMode::TRAJECTORY, 8);
+  p.spatial.trajRate = 0.5f;
+  engine.updateParameters(p);
+
+  runEngine(engine, 8, 600 * 48000 / 512);  // Ten minutes of audio
+  std::vector<double> energy = runEngine(engine, 8, 4 * 48000 / 512);  // Two periods
+  for (int ch = 0; ch < 8; ++ch) EXPECT_TRUE(energy[ch] > 0.0);
+  pass();
+}
+
+TEST(test_spatial_distance_default_curve) {
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(makeSpatial(ec2::AllocationMode::DISTANCE, 4));
+
+  auto levelDb = [&](float freq) {
+    ec2::GrainMetadata meta{};
+    meta.spectralCentroid = freq;
+    ec2::PanningVector pv = alloc.allocate(meta);
+    return 20.0f * std::log10(pv.gains[firstActiveChannel(pv)]);
+  };
+  // 40 dB between distfreqmin (20 Hz) and distfreqmax (20 kHz), linear in dB over log frequency
+  EXPECT_NEAR(levelDb(20000.0f), 0.0f, 0.1f);
+  EXPECT_NEAR(levelDb(8000.0f), -5.3f, 0.1f);
+  EXPECT_NEAR(levelDb(500.0f), -21.4f, 0.1f);
+  EXPECT_NEAR(levelDb(20.0f), -40.0f, 0.1f);
+  pass();
+}
+
+// ---------------------------------------------------------------------------
 // Line (ramp generator) tests
 // ---------------------------------------------------------------------------
 
@@ -896,6 +1194,20 @@ int main() {
   printf("\nDistance spatial allocator\n");
   RUN(test_spatial_distance_mode_gain_attenuation);
   RUN(test_spatial_distance_all_channels_valid);
+
+  printf("\nMultichannel allocation\n");
+  RUN(test_engine_fixed_mode_uses_fixed_channel);
+  RUN(test_engine_empty_soundfile_slot_falls_back);
+  RUN(test_engine_request_stop_all);
+  RUN(test_engine_pitchmap_uses_absolute_playback);
+  RUN(test_spatial_random_is_uniform);
+  RUN(test_spatial_weighted_correlation);
+  RUN(test_spatial_weighted_correlation_leaves_muted_channel);
+  RUN(test_spatial_loadbalance_follows_released_grains);
+  RUN(test_voice_pool_releases_grains_to_allocator);
+  RUN(test_spatial_pitchmap_equal_bounds);
+  RUN(test_engine_trajectory_moves_after_long_run);
+  RUN(test_spatial_distance_default_curve);
 
   printf("\nLine\n");
   RUN(test_line_reaches_target);

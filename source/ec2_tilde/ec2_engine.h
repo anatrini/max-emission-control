@@ -247,6 +247,7 @@ private:
   float mPrevScanRange = 0.5f;
   float mPrevScanSpeed = 1.0f;
   int mPrevSoundFile = 0;
+  std::atomic<int> mCurrentBufferFrames{0};  // Length of the buffer being played (read by the display)
   bool mScannerNeedsReset = true;  // Force reset on first run
 
   std::atomic<int> mActiveVoiceCount{0};

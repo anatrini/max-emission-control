@@ -2,7 +2,7 @@
 
 ec2~ is a multichannel granular synthesis external for Max, based on the concepts from Curtis Roads's *Microsound* and the original EmissionControl2 project. It runs a pool of up to 2048 simultaneous grain voices with flexible spatial routing across up to 16 output channels, six independent LFOs, per-parameter stochastic deviation, and full OSC control.
 
-**Version**: 1.0.5-alpha — macOS only (Universal Binary: Apple Silicon + Intel), Max 8.0+
+**Version**: 1.0.6-beta — macOS only (Universal Binary: Apple Silicon + Intel), Max 8.0+
 
 ---
 
@@ -10,7 +10,7 @@ ec2~ is a multichannel granular synthesis external for Max, based on the concept
 
 ### Precompiled binary
 
-Download `ec2~-1.0.5-alpha-macos.zip` from the [Releases](https://github.com/anatrini/max-emission-control/releases/latest) page, unzip it, and copy `ec2~.mxo` to your Max library folder:
+Download `ec2.-1.0.6-beta-macos.zip` from the [Releases](https://github.com/anatrini/max-emission-control/releases) page, unzip it, and copy `ec2~.mxo` to your Max library folder:
 
 ```bash
 cp -r ec2~.mxo ~/Documents/Max\ 9/Library/
@@ -50,13 +50,15 @@ There is no dedicated help patch yet. For a complete parameter reference, open `
 The `patchers/` folder contains two files:
 
 - **`ec2_testpatch.maxpat`** — a ready-to-use patch for testing the external. It requires the [odot](https://github.com/CNMAT/CNMAT-odot) library for Max to be installed, since ec2~ uses OSC bundles for parameter communication.
-- **`ec2_GUI.maxpat`** — the graphical control interface that opens when you double-click the ec2~ object. This file must be in Max's search path, otherwise the GUI will not open. Add the `patchers/` folder to your Max file preferences.
+- **`ec2_GUI.maxpat`** — an optional graphical control interface. Open it like any other patch: it sends its messages through `s ec2-params` and receives the display data through `r ec2-data`.
+
+Double-clicking the ec2~ object opens its built-in parameter window, which needs no additional file.
 
 ---
 
 ## Parameters
 
-All parameters are sent as OSC messages to the left inlet: `/parametername value`.
+All parameters are sent as OSC messages to the left inlet: `/parametername value`. The leading slash is optional, except for LFO routing (`/lfo1_to_...`).
 
 ### Synthesis
 
@@ -66,7 +68,7 @@ All parameters are sent as OSC messages to the left inlet: `/parametername value
 | `/duration` | 0.046–10000 ms | 100 | Grain length |
 | `/amp` | −180–48 dBFS | −6 | Output amplitude |
 | `/playback` | −32–32 | 1 | Playback rate / transposition |
-| `/envelope` | 0–1 | 0.5 | Envelope shape (0=Tukey, 1=Expodec) |
+| `/envelope` | 0–1 | 0.5 | Envelope shape (0=Expodec, 0.5=Tukey, 1=Reverse expodec) |
 | `/streams` | 1–20 | 1 | Number of simultaneous grain streams |
 | `/async` | 0–1 | 0 | Timing jitter |
 | `/intermittency` | 0–1 | 0 | Grain dropout probability |
@@ -90,11 +92,11 @@ All parameters are sent as OSC messages to the left inlet: `/parametername value
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| `/pan` | −1–1 | 0 | Stereo pan position |
+| `/pan` | −1–1 | 0 | Stereo pan position (1–2 outputs only) |
 | `@outputs` | 1–16 | 2 | Number of output channels (set at instantiation) |
 | `@allocmode` | 0–7 | 1 | Spatial allocation mode (see below) |
 
-**Allocation modes:**
+**Allocation modes** (3 or more outputs; with 1–2 outputs grains always use `/pan`):
 
 | Value | Name | Behaviour |
 |-------|------|-----------|
@@ -103,13 +105,13 @@ All parameters are sent as OSC messages to the left inlet: `/parametername value
 | 2 | Random | Uniform random channel selection |
 | 3 | Weighted random | Random with per-channel probability weights |
 | 4 | Load-balanced | Grains routed to the least-busy channel |
-| 5 | Pitch-map | Low pitch → first channel, high pitch → last channel |
+| 5 | Pitch-map | Slow playback → first channels, fast playback → last channels |
 | 6 | Trajectory | Grains follow an automated spatial path over time |
-| 7 | Distance | Spectral centroid mapped to virtual listener distance |
+| 7 | Distance | Grain filter frequency mapped to virtual listener distance (low = far and quiet) |
 
 ### Stochastic deviation
 
-Any parameter can have per-grain random variation by appending `_dev`:
+Synthesis, scanning, filter and pan parameters can have random variation by appending `_dev`:
 
 ```
 /grainrate_dev 5       → each grain's rate varies ± 5 Hz
@@ -119,7 +121,7 @@ Any parameter can have per-grain random variation by appending `_dev`:
 
 ### LFOs
 
-Six independent LFOs can modulate any parameter:
+Six independent LFOs can modulate the synthesis, scanning, filter and pan parameters (not the spatial allocation ones):
 
 ```
 /lfo1rate 0.5          → LFO 1 frequency in Hz
@@ -152,7 +154,7 @@ With `@mc 1`, all channels are packed into a single multichannel cable:
 
 ## Credits
 
-ec2~ is a Max port of [EmissionControl2](https://github.com/EmissionControl2/EmissionControl2), originally developed by Greg Surges, Rodney DuPlessis, and Karl Yerkes, based on Curtis Roads's granular synthesis theory.
+ec2~ is a Max port of [EmissionControl2](https://github.com/EmissionControl2/EmissionControl2), originally developed by Jack Kilgore and Rodney DuPlessis under the direction of Curtis Roads, and based on his granular synthesis theory.
 
 Max port, spatial audio engine, multichannel allocation, and OSC integration by Alessandro Anatrini.
 

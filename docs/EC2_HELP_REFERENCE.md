@@ -10,7 +10,7 @@ ec2~ generates grain clouds from a `buffer~`, distributing grains across multipl
 ec2~ @buffer mybuffer @outputs 8 @allocmode 2 @mc 1
 ```
 
-Parameters accept OSC-style messages (`/param value`) or FullPacket bundles. A native parameter window is accessible by double-clicking the object.
+Parameters accept OSC-style messages (`/param value`) or FullPacket bundles. The leading slash is optional, except for LFO routing (`/lfo<N>_to_<param>`). A native parameter window is accessible by double-clicking the object.
 
 ---
 
@@ -18,10 +18,9 @@ Parameters accept OSC-style messages (`/param value`) or FullPacket bundles. A n
 
 | Inlet | Type | Description |
 |-------|------|-------------|
-| 0 | messages | OSC messages, FullPacket bundles, attributes |
-| 1 | signal | Scan position (0–1), overrides `/scanstart` automation |
-| 2 | signal | Grain rate (Hz), overrides `/grainrate` |
-| 3 | signal | Playback rate, overrides `/playback` |
+| 0 (left) | messages, signal | OSC messages, FullPacket bundles, attributes. Signal: scan position (0–1), overrides `/scanstart` automation |
+| 1 | signal | Grain rate (Hz), overrides `/grainrate` |
+| 2 (right) | signal | Playback rate, overrides `/playback` |
 
 Signal inlets take effect only when a signal cable is connected. When disconnected, the corresponding message parameter is used.
 
@@ -39,7 +38,7 @@ Signal inlets take effect only when a signal cable is connected. When disconnect
 
 ### OSC Visualization Output
 
-The rightmost outlet sends an OSC FullPacket every audio vector containing:
+The rightmost outlet sends an OSC FullPacket every 40 ms while the DSP is on, and whenever a parameter changes, containing:
 
 ```
 /grain_count <int>                    Number of active grains
@@ -71,7 +70,7 @@ Example with `@max_count 4` and 2 active grains:
 
 ## Double-Click
 
-Opens a native parameter window showing all parameters with real-time sliders and readouts.
+Opens a native parameter window showing all parameters with real-time sliders and readouts. The `ec2_GUI.maxpat` patch is a separate, optional interface.
 
 ---
 
@@ -87,8 +86,10 @@ Structural attributes. Set at creation time or via message (without `/` prefix).
 | `@outputs` | int | 1–16 | 2 | Number of output channels |
 | `@mc` | int | 0–1 | 0 | 0 = separate outlets, 1 = MC cable |
 | `@allocmode` | int | 0–7 | 1 | Spatial allocation mode (see below) |
-| `@soundfile` | int | 0–15 | 0 | Buffer index for `polybuffer~` |
+| `@soundfile` | int | 0–15 | 0 | Buffer index (reserved: `polybuffer~` is not supported yet, index 0 is always used) |
 | `@max_count` | int | 1–2048 | 32 | Fixed size of `/grain_positions` list |
+
+> **Note:** mono and stereo buffers are supported. With larger buffers only the first 2 channels are used, and a warning is printed to the Max console.
 
 ---
 
@@ -96,13 +97,15 @@ Structural attributes. Set at creation time or via message (without `/` prefix).
 
 Controls how grains are distributed across output channels.
 
+> **Note:** allocation modes apply with 3 or more outputs. With `@outputs 1` or `2` they are ignored and grains are positioned with `/pan`.
+
 ### Mode 0: Fixed
 
 All grains route to a single channel. Use for mono output or when external spatialization handles routing.
 
 | Parameter | Type | Range | Default | Description |
 |-----------|------|-------|---------|-------------|
-| `/fixedchan` | int | 1–16 | 1 | Target output channel (1-indexed) |
+| `/fixedchan` | int | 1–16 | 1 | Target output channel (1-indexed, limited to `@outputs`) |
 
 ---
 
@@ -138,10 +141,12 @@ Grains assigned randomly according to per-channel probability weights. Creates b
 | Parameter | Type | Range | Default | Description |
 |-----------|------|-------|---------|-------------|
 | `/randspread_weighted` | float | 0–1 | 0 | Panning between adjacent channels |
-| `/spatialcorr_weighted` | float | 0–1 | 0 | Correlation between successive positions |
-| `/weights` | list | floats ≥ 0 | uniform | Per-channel weights (auto-normalized) |
+| `/spatialcorr_weighted` | float | 0–1 | 0 | Probability of staying on the previous grain's channel (0=independent). The overall proportions still follow the weights; at 1 the channel never changes |
+| `/weights` | list | floats ≥ 0 | uniform | Per-channel weights (auto-normalized). Channels left out of the list get weight 0; an empty or all-zero list restores uniform weights |
 
 Example: `/weights 0.5 0.3 0.1 0.1` → 50% of grains to channel 1, 30% to channel 2, etc.
+
+`/weights` must be sent as a Max list: it is not read inside FullPacket bundles.
 
 ---
 
@@ -156,7 +161,9 @@ Example: `/weights 0.5 0.3 0.1 0.1` → 50% of grains to channel 1, 30% to chann
 
 ### Mode 5: Pitch-Map
 
-Maps grain pitch (derived from the `/playback` rate and filter frequency) to spatial position. Low pitches route toward lower-numbered channels, high pitches toward higher-numbered channels (logarithmic mapping). Creates spectral–spatial correlation.
+Maps grain pitch to spatial position. The pitch is `|playback| × 440 Hz`, using each grain's own playback rate after LFO and deviation: reversed grains map like forward ones, and the filter frequency has no effect. Low pitches route toward lower-numbered channels, high pitches toward higher-numbered channels (logarithmic mapping).
+
+To spread grains over the whole array, set the range around the rates in use: for playback rates from 0.5 to 2, `/pitchmin 220` and `/pitchmax 880`.
 
 | Parameter | Type | Range | Default | Description |
 |-----------|------|-------|---------|-------------|
@@ -192,16 +199,16 @@ Trajectory shapes:
 
 ### Mode 7: Distance
 
-Maps each grain's spectral centroid (set via `/filterfreq`) to a virtual distance from a fixed listener position. Closer grains (high spectral content) are louder; farther grains (low spectral content) are attenuated by an inverse power-law. Channel assignment cycles round-robin through the active channel list.
+Maps each grain's filter frequency (`/filterfreq`, after LFO and deviation) to a virtual distance from a fixed listener position. Closer grains (high frequency) are louder; farther grains (low frequency) are attenuated. The filter frequency is used even when the filter is bypassed (`/resonance 0`). Channel assignment cycles round-robin through the active channel list.
 
 | Parameter | Type | Range | Default | Description |
 |-----------|------|-------|---------|-------------|
-| `/distfreqmin` | float | 20–20000 Hz | 20 | Spectral centroid mapped to far distance |
-| `/distfreqmax` | float | 20–20000 Hz | 20000 | Spectral centroid mapped to near distance |
+| `/distfreqmin` | float | 20–20000 Hz | 20 | Filter frequency mapped to far distance (−40 dB) |
+| `/distfreqmax` | float | 20–20000 Hz | 20000 | Filter frequency mapped to near distance (0 dB) |
 
-Distance model is controlled internally via engine defaults: attenuation exponent = 2.0 (inverse square law), near clip = 0.1, far clip = 100.0.
+The level falls by a constant number of dB per octave, 40 dB in total between `/distfreqmax` and `/distfreqmin`. With the default range: 0 dB at 20 kHz, about −5 dB at 8 kHz, −21 dB at 500 Hz, −40 dB at 20 Hz.
 
-> **Practical note:** Use `/filterfreq` to control perceived distance. Low `/filterfreq` values (< 500 Hz) place grains far away (quiet); high values (> 5000 Hz) bring them close (loud).
+> **Practical note:** Use `/filterfreq` and `/filterfreq_dev` to control perceived distance, and narrow `/distfreqmin`–`/distfreqmax` around the frequencies in use for a stronger effect.
 
 ---
 
@@ -216,7 +223,7 @@ Distance model is controlled internally via engine defaults: attenuation exponen
 | `/intermittency` | float | 0–1 | 0 | Probability of grain dropout (0=none, 1=all dropped) |
 | `/streams` | int | 1–20 | 1 | Number of parallel synchronous grain streams (multiplies effective rate) |
 
-> `/streams N` multiplies the effective grain rate by N. All N streams share the same scan position and parameters; each grain receives a unique stream ID (0–N−1) used by spatial allocation.
+> `/streams N` multiplies the effective grain rate by N. All N streams share the same scan position and parameters. Spatial allocation works per grain and does not depend on the stream.
 
 ---
 
@@ -226,7 +233,7 @@ Distance model is controlled internally via engine defaults: attenuation exponen
 |-----------|------|-------|---------|-------------|
 | `/playback` | float | −32 to 32 | 1 | Playback rate (1=normal, −1=reverse, 0=freeze) |
 | `/duration` | float | 0.046–10000 ms | 100 | Grain duration |
-| `/envelope` | float | 0–1 | 0.5 | Envelope shape (0=Tukey/cosine-bell, 1=Expodec) |
+| `/envelope` | float | 0–1 | 0.5 | Envelope shape (0=Expodec, 0.5=Tukey, 1=Reverse expodec; values in between interpolate) |
 | `/amp` | float | −180 to 48 dB | −6 | Output amplitude in dBFS |
 
 ---
@@ -248,12 +255,12 @@ At resonance = 0 the filter is bypassed entirely (zero CPU cost). Filter coeffic
 
 | Parameter | Type | Range | Default | Description |
 |-----------|------|-------|---------|-------------|
-| `/pan` | float | −1 to 1 | 0 | Stereo pan position (legacy stereo mode only) |
+| `/pan` | float | −1 to 1 | 0 | Stereo pan position (1–2 outputs only) |
 | `/scanstart` | float | 0–1 | 0 | Scanner start position in buffer (normalized) |
 | `/scanrange` | float | −1 to 1 | 0.5 | Scan window size (negative = reverse direction) |
 | `/scanspeed` | float | −32 to 32 | 1 | Automatic scan speed (1=real-time, 2=double speed) |
 
-The scanner moves continuously from `scanstart` across `scanrange` at `scanspeed`. When inlet 1 carries a signal, scan position is overridden sample-by-sample.
+The scanner moves continuously from `scanstart` across `scanrange` at `scanspeed`. When the left inlet carries a signal, scan position is overridden sample-by-sample.
 
 ---
 
@@ -261,7 +268,7 @@ The scanner moves continuously from `scanstart` across `scanrange` at `scanspeed
 
 | Parameter | Type | Range | Default | Description |
 |-----------|------|-------|---------|-------------|
-| `/soundfile` | int | 0–15 | 0 | Active buffer index for `polybuffer~` sources |
+| `/soundfile` | int | 0–15 | 0 | Active buffer index. `polybuffer~` is not supported yet: only index 0 is loaded, and the other indices fall back to it |
 
 ---
 
@@ -339,9 +346,11 @@ Connect an LFO to any modulatable parameter with:
 
 **Modulatable parameters:**
 
-`grainrate`, `async`, `intermittency`, `streams`, `playback`, `duration`, `envelope`, `amplitude`, `filterfreq`, `resonance`, `pan`, `scanstart`, `scanrange`, `scanspeed`, `soundfile`, `fixedchan`, `rrstep`, `randspread`, `randspread_weighted`, `spatialcorr`, `spatialcorr_weighted`, `pitchmin`, `pitchmax`, `distfreqmin`, `distfreqmax`, `trajshape`, `trajrate`, `trajdepth`
+`grainrate`, `async`, `intermittency`, `streams`, `playback`, `duration`, `envelope`, `amplitude`, `filterfreq`, `resonance`, `pan`, `scanstart`, `scanrange`, `scanspeed`, `soundfile`
 
-**Not modulatable:** deviation parameters (`*_dev`), LFO configuration parameters
+`amp` is accepted as a synonym of `amplitude`.
+
+**Not modulatable:** spatial allocation parameters, deviation parameters (`*_dev`), LFO configuration parameters. Trying to connect them prints an error to the Max console.
 
 ---
 
@@ -350,7 +359,7 @@ Connect an LFO to any modulatable parameter with:
 | Message | Description |
 |---------|-------------|
 | `clear` | Stop all active grains immediately |
-| `showbuffer` | Print buffer name, frames, channels, and duration to Max console |
+| `showbuffer` | Open the window of the source `buffer~` |
 
 ---
 
@@ -362,7 +371,7 @@ Accepts OSC bundles for batch parameter updates in a single message:
 FullPacket <size> <pointer>
 ```
 
-All `/param value` messages listed in this reference can be sent via FullPacket. Useful for snapshot recall or parameter sets received from `udpreceive`.
+All single-value `/param value` messages listed in this reference can be sent via FullPacket. `/weights` and LFO routing (`/lfo<N>_to_<param>`) are not read inside bundles: send them as Max messages. Useful for snapshot recall or parameter sets received from `udpreceive`.
 
 ---
 

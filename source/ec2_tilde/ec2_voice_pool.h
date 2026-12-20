@@ -13,6 +13,8 @@
 
 namespace ec2 {
 
+class SpatialAllocator;
+
 /**
  * Voice pool for managing grain allocation
  * Uses free-list pattern for efficient allocation/deallocation
@@ -51,8 +53,10 @@ public:
    * @param outBuffers - Array of output buffers (one per channel)
    * @param numChannels - Number of output channels
    * @param numFrames - Number of frames to process
+   * @param allocator - Optional: notified when a grain finishes (load-balance mode)
    */
-  void processActiveVoices(float** outBuffers, int numChannels, int numFrames);
+  void processActiveVoices(float** outBuffers, int numChannels, int numFrames,
+                           SpatialAllocator* allocator = nullptr);
 
   /**
    * Stop all active grains

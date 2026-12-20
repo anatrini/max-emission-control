@@ -89,6 +89,12 @@ public:
   float getSourceIndex() const { return mSourceIndex; }
 
   /**
+   * Get the channel gains assigned by the spatial allocator
+   * (non-zero = the grain was counted on that channel)
+   */
+  const std::array<float, MAX_AUDIO_OUTS>& getChannelGains() const { return mChannelGains; }
+
+  /**
    * Get grain duration in seconds
    */
   float getDuration() const { return mDurationS; }

@@ -166,6 +166,7 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
       }
     }
   }
+  mCurrentBufferFrames.store(currentBuffer->frames, std::memory_order_relaxed);
 
   // Apply modulation and deviation to scan parameters
   // Note: scanBegin deviation is applied per-grain (to individual grain positions)
@@ -357,11 +358,12 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
   }
 
   // Process all active voices (batch processing for efficiency)
-  mVoicePool.processActiveVoices(outBuffers, numChannels, numFrames);
+  mVoicePool.processActiveVoices(outBuffers, numChannels, numFrames, &mSpatialAllocator);
 }
 
 void GranularEngine::stopAllGrains() {
   mVoicePool.stopAll();
+  mSpatialAllocator.clearActiveCounts();
   mActiveVoiceCount.store(0, std::memory_order_relaxed);
 }
 
@@ -431,21 +433,15 @@ float GranularEngine::applyDeviation(float baseValue, float deviation,
 }
 
 float GranularEngine::getScanPosition() const {
-  // Get current buffer to determine frame count for normalization
-  // (mPrevSoundFile = slot actually played, after LFO modulation and fallback)
-  // Bounds check to prevent crash
-  if (mAudioBuffers.empty() || mPrevSoundFile < 0 ||
-      static_cast<size_t>(mPrevSoundFile) >= mAudioBuffers.size()) {
-    return 0.0f;
-  }
-
-  auto buffer = mAudioBuffers[mPrevSoundFile];
-  if (!buffer || buffer->frames == 0) {
+  // Called from the main thread: use the cached length, never mAudioBuffers
+  // (the audio thread may be swapping it)
+  int frames = mCurrentBufferFrames.load(std::memory_order_relaxed);
+  if (frames <= 0) {
     return 0.0f;
   }
 
   // Normalize scan index to 0-1 range
-  float normalizedPos = mCurrentScanIndex / static_cast<float>(buffer->frames);
+  float normalizedPos = mCurrentScanIndex / static_cast<float>(frames);
 
   // Clamp to valid range
   return std::max(0.0f, std::min(1.0f, normalizedPos));
@@ -453,17 +449,8 @@ float GranularEngine::getScanPosition() const {
 
 void GranularEngine::getGrainPositions(std::vector<float>& positions, int maxCount,
                                        float& minPos, float& maxPos) const {
-  // Get current buffer frame count for normalization
-  // (mPrevSoundFile = slot actually played, after LFO modulation and fallback)
-  // Bounds check to prevent crash
-  float bufferFrames = 0.0f;
-  if (!mAudioBuffers.empty() && mPrevSoundFile >= 0 &&
-      static_cast<size_t>(mPrevSoundFile) < mAudioBuffers.size()) {
-    auto buffer = mAudioBuffers[mPrevSoundFile];
-    if (buffer && buffer->frames > 0) {
-      bufferFrames = static_cast<float>(buffer->frames);
-    }
-  }
+  // Cached length of the buffer being played (see getScanPosition)
+  float bufferFrames = static_cast<float>(mCurrentBufferFrames.load(std::memory_order_relaxed));
 
   // Delegate to voice pool
   mVoicePool.getGrainPositions(positions, maxCount, bufferFrames, minPos, maxPos);
