@@ -1080,6 +1080,26 @@ TEST(test_spatial_pitchmap_equal_bounds) {
   pass();
 }
 
+TEST(test_spatial_pitchmap_range_edges_not_silent) {
+  ec2::SpatialParameters params = makeSpatial(ec2::AllocationMode::PITCHMAP, 8);
+  params.pitchMin = 220.0f;
+  params.pitchMax = 880.0f;
+  ec2::SpatialAllocator alloc;
+  alloc.updateParameters(params);
+
+  // At and beyond both ends of the range grains go fully to the first/last channel
+  const float pitches[] = {110.0f, 220.0f, 880.0f, 1760.0f};
+  const int expected[] = {0, 0, 7, 7};
+  for (int k = 0; k < 4; ++k) {
+    ec2::GrainMetadata meta{};
+    meta.pitch = pitches[k];
+    ec2::PanningVector pv = alloc.allocate(meta);
+    EXPECT_EQ(firstActiveChannel(pv), expected[k]);
+    EXPECT_NEAR(pv.gains[expected[k]], 1.0f, 1e-6f);
+  }
+  pass();
+}
+
 TEST(test_engine_trajectory_moves_after_long_run) {
   ec2::GranularEngine engine(256);
   engine.initialize(48000.0f);
@@ -1206,6 +1226,7 @@ int main() {
   RUN(test_spatial_loadbalance_follows_released_grains);
   RUN(test_voice_pool_releases_grains_to_allocator);
   RUN(test_spatial_pitchmap_equal_bounds);
+  RUN(test_spatial_pitchmap_range_edges_not_silent);
   RUN(test_engine_trajectory_moves_after_long_run);
   RUN(test_spatial_distance_default_curve);
 

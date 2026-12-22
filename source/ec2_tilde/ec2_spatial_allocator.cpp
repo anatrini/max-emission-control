@@ -452,6 +452,13 @@ PanningVector SpatialAllocator::allocateDistance(const GrainMetadata& grain) {
 // ============================================================================
 
 void SpatialAllocator::panBetweenChannels(PanningVector& pv, int chL, int chR, float alpha) {
+  // Same channel on both sides (e.g. pitch-map at the end of its range): full gain.
+  // Without this, the second assignment overwrote the first with sin(0) = 0 (silence)
+  if (chL == chR) {
+    pv.gains[chL] = 1.0f;
+    return;
+  }
+
   // Constant-power panning
   alpha = std::clamp(alpha, 0.0f, 1.0f);
 
