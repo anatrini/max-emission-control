@@ -169,9 +169,15 @@ public:
                          const float* playbackSignal);
 
   /**
-   * Stop all active grains
+   * Stop all active grains (audio thread only: the voice pool is not thread-safe)
    */
   void stopAllGrains();
+
+  /**
+   * Request stopAllGrains() from another thread (e.g. the Max "clear" message);
+   * it runs at the start of the next audio vector
+   */
+  void requestStopAllGrains() { mStopAllPending.store(true, std::memory_order_release); }
 
   /**
    * Get number of active voices
@@ -229,6 +235,9 @@ private:
   std::atomic_flag mBufferLock = ATOMIC_FLAG_INIT;
   std::atomic<bool> mBufferUpdatePending{false};
 
+  // Deferred stop-all request: requestStopAllGrains (main thread) → processWithSignals (audio thread)
+  std::atomic<bool> mStopAllPending{false};
+
   float mSampleRate = DEFAULT_SAMPLE_RATE;
   float mCurrentScanIndex = 0.0f;
   Line<double> mScanner;  // For scan position control
@@ -238,12 +247,14 @@ private:
   float mPrevScanRange = 0.5f;
   float mPrevScanSpeed = 1.0f;
   int mPrevSoundFile = 0;
+  std::atomic<int> mCurrentBufferFrames{0};  // Length of the buffer being played (read by the display)
   bool mScannerNeedsReset = true;  // Force reset on first run
 
   std::atomic<int> mActiveVoiceCount{0};
   int mGrainCounter = 0;                // Monotonically incrementing ID per emitted grain
   int mCurrentStreamId = 0;             // Cycles 0..streams-1 for per-stream routing
-  float mGrainEmissionTime = 0.0f;      // Track time for spatial allocator
+  double mGrainEmissionTime = 0.0;      // Track time for spatial allocator (double: a float
+                                        // accumulator stops advancing after a few minutes)
 
   // LFO system (Phase 9)
   LFO mLFOs[MAX_LFOS];

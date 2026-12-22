@@ -52,10 +52,11 @@ void Grain::configure(const GrainParameters &params, float sampleRate) {
   configureAmplitude(params.amplitudeDb, voiceCount);
 
   // Configure panning (stereo or multichannel)
+  // Keep the allocator's gains in both cases: they are needed to release the grain
+  mChannelGains = params.channelGains;
   if (params.useMultichannelGains) {
     // Use multichannel gains from spatial allocator
     mUseMultichannelGains = true;
-    mChannelGains = params.channelGains;
     // Apply amplitude to all gains
     for (float &gain : mChannelGains) {
       gain *= mAmp;

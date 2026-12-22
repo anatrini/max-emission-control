@@ -54,7 +54,7 @@ enum class TieBreakMode {
  * Grain metadata for allocation decisions
  */
 struct GrainMetadata {
-  float emissionTime;       // Time of grain emission (seconds)
+  double emissionTime;      // Time of grain emission (seconds)
   float pitch;              // Grain pitch (Hz or MIDI note)
   float spectralCentroid;   // Spectral centroid (Hz)
   int streamId;             // Stream identifier
@@ -114,7 +114,7 @@ struct SpatialParameters {
   float distFreqMax = 20000.0f;      // Hz — maps to near distance
   float distanceAttenuation = 2.0f;  // Distance exponent
   float nearClip = 0.1f;
-  float farClip = 100.0f;
+  float farClip = 1.0f;              // far/near = 10 with exponent 2: 40 dB range
 
   // Constructor with default channel list (all 16)
   SpatialParameters() {
@@ -196,8 +196,14 @@ public:
 
   /**
    * Notify allocator when a grain finishes (for load-balance mode)
+   * @param gains - The grain's channel gains, as returned by allocate()
    */
-  void releaseGrain(const std::vector<int>& channels);
+  void releaseGrain(const std::array<float, MAX_AUDIO_OUTS>& gains);
+
+  /**
+   * Forget all active grains (when the voice pool is cleared)
+   */
+  void clearActiveCounts() { mActiveCount.fill(0); }
 
   /**
    * Set sample rate (for trajectory mode timing)
@@ -224,6 +230,7 @@ private:
   std::mt19937 mRng;                              // Random generator
   float mTrajectoryPhase = 0.0f;                  // Trajectory state
   float mLastRandomChannel = 0.0f;                // For spatial correlation
+  int mLastWeightedIndex = -1;                    // For spatial correlation (weighted mode)
   float mSampleRate = DEFAULT_SAMPLE_RATE;
   int mGrainCounter = 0;                          // Global grain counter
   int mNumActiveStreams = 1;                       // Active stream count (stream routing)
@@ -251,7 +258,7 @@ private:
   bool isChannelAllowed(int ch) const;
 
   // Helper: evaluate trajectory at given time
-  float evaluateTrajectory(float time);
+  float evaluateTrajectory(double time);
 };
 
 }  // namespace ec2

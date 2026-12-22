@@ -4,6 +4,7 @@
  */
 
 #include "ec2_voice_pool.h"
+#include "ec2_spatial_allocator.h"
 #include <algorithm>
 
 namespace ec2 {
@@ -56,13 +57,15 @@ void VoicePool::releaseVoice(Grain* voice) {
   mFreeList.push_back(voice);
 }
 
-void VoicePool::processActiveVoices(float** outBuffers, int numChannels, int numFrames) {
+void VoicePool::processActiveVoices(float** outBuffers, int numChannels, int numFrames,
+                                    SpatialAllocator* allocator) {
   // Grain-major processing: each grain processes the entire buffer before moving to the next.
   // Eliminates per-frame stack allocation (previously MAX_AUDIO_OUTS pointers × numFrames).
   for (int i = static_cast<int>(mActiveVoices.size()) - 1; i >= 0; --i) {
     Grain* grain = mActiveVoices[i];
     bool stillActive = grain->processBuffer(outBuffers, numChannels, numFrames);
     if (!stillActive) {
+      if (allocator) allocator->releaseGrain(grain->getChannelGains());
       releaseVoice(grain);
     }
   }

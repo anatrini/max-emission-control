@@ -102,6 +102,11 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
     }
   }
 
+  // Stop all grains if requested from another thread ("clear" message)
+  if (mStopAllPending.exchange(false, std::memory_order_acq_rel)) {
+    stopAllGrains();
+  }
+
   // Process LFOs for the entire buffer duration (FIX: advance by numFrames, not 1)
   processLFOs(numFrames);
 
@@ -151,11 +156,17 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
   if (!currentBuffer || currentBuffer->size == 0) {
     // Fallback to base soundFile if modulated index has no buffer
     currentBuffer = getAudioBuffer(mParams.soundFile);
-    if (!currentBuffer || currentBuffer->size == 0) {
-      return;  // No audio to process
-    }
     modulatedSoundFile = mParams.soundFile;  // Use fallback
+    if (!currentBuffer || currentBuffer->size == 0) {
+      // Base slot empty too: fall back to slot 0 (only slot 0 is loaded until polybuffer~ support)
+      currentBuffer = getAudioBuffer(0);
+      modulatedSoundFile = 0;
+      if (!currentBuffer || currentBuffer->size == 0) {
+        return;  // No audio to process
+      }
+    }
   }
+  mCurrentBufferFrames.store(currentBuffer->frames, std::memory_order_relaxed);
 
   // Apply modulation and deviation to scan parameters
   // Note: scanBegin deviation is applied per-grain (to individual grain positions)
@@ -286,8 +297,6 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
           grainPlaybackRate = applyModulation(mParams.playbackRate, mParams.modPlaybackRate, -32.0f, 32.0f);
         }
 
-        metadata.pitch = grainPlaybackRate * 440.0f;
-        metadata.spectralCentroid = mParams.filterFreq;
         // Assign stream ID and advance the cyclic counter (0..streams-1).
         // SYNCHRONOUS: cycles through N stream IDs at N× rate.
         // ASYNCHRONOUS: multiple triggers per frame each get the next ID.
@@ -295,9 +304,6 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
         metadata.streamId = mCurrentStreamId;
         mCurrentStreamId = (mCurrentStreamId + 1) % std::max(1, modulatedStreams);
         metadata.grainIndex = mGrainCounter++;
-
-        // Get spatial allocation (multichannel panning gains)
-        PanningVector panning = mSpatialAllocator.allocate(metadata);
 
         // Apply modulation to other parameters (Phase 9)
         float modulatedDuration = applyModulation(mParams.grainDuration, mParams.modGrainDuration, 1.0f, 10000.0f);
@@ -316,6 +322,13 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
         modulatedFilterFreq = applyDeviation(modulatedFilterFreq, mParams.filterFreqDeviation, 20.0f, 24000.0f);
         modulatedResonance = applyDeviation(modulatedResonance, mParams.resonanceDeviation, 0.0f, 1.0f);
 
+        // Get spatial allocation (multichannel panning gains) from the grain's actual
+        // values, after LFO modulation and deviation: pitch-map (mode 5) uses |playback|
+        // so reversed grains map like forward ones, distance (mode 7) the grain's filter freq
+        metadata.pitch = std::abs(grainPlaybackRate) * 440.0f;
+        metadata.spectralCentroid = modulatedFilterFreq;
+        PanningVector panning = mSpatialAllocator.allocate(metadata);
+
         // Configure grain parameters
         GrainParameters grainParams;
         grainParams.sourceBuffer = currentBuffer;
@@ -329,8 +342,9 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
         grainParams.resonance = modulatedResonance;
         grainParams.activeVoiceCount = &mActiveVoiceCount;
 
-        grainParams.useMultichannelGains = (mParams.spatial.mode != AllocationMode::FIXED &&
-                                            mParams.spatial.numChannels > 2);
+        // Multichannel gains for every allocation mode (FIXED routes to fixedchan)
+        // when there are > 2 channels; mono/stereo always use legacy panning
+        grainParams.useMultichannelGains = (mParams.spatial.numChannels > 2);
         grainParams.channelGains = panning.gains;
 
         grain->configure(grainParams, mSampleRate);
@@ -340,15 +354,16 @@ void GranularEngine::processWithSignals(float** outBuffers, int numChannels, int
     }
 
     // Advance grain emission time
-    mGrainEmissionTime += 1.0f / mSampleRate;
+    mGrainEmissionTime += 1.0 / mSampleRate;
   }
 
   // Process all active voices (batch processing for efficiency)
-  mVoicePool.processActiveVoices(outBuffers, numChannels, numFrames);
+  mVoicePool.processActiveVoices(outBuffers, numChannels, numFrames, &mSpatialAllocator);
 }
 
 void GranularEngine::stopAllGrains() {
   mVoicePool.stopAll();
+  mSpatialAllocator.clearActiveCounts();
   mActiveVoiceCount.store(0, std::memory_order_relaxed);
 }
 
@@ -418,20 +433,15 @@ float GranularEngine::applyDeviation(float baseValue, float deviation,
 }
 
 float GranularEngine::getScanPosition() const {
-  // Get current buffer to determine frame count for normalization
-  // Bounds check to prevent crash
-  if (mAudioBuffers.empty() || mParams.soundFile < 0 ||
-      static_cast<size_t>(mParams.soundFile) >= mAudioBuffers.size()) {
-    return 0.0f;
-  }
-
-  auto buffer = mAudioBuffers[mParams.soundFile];
-  if (!buffer || buffer->frames == 0) {
+  // Called from the main thread: use the cached length, never mAudioBuffers
+  // (the audio thread may be swapping it)
+  int frames = mCurrentBufferFrames.load(std::memory_order_relaxed);
+  if (frames <= 0) {
     return 0.0f;
   }
 
   // Normalize scan index to 0-1 range
-  float normalizedPos = mCurrentScanIndex / static_cast<float>(buffer->frames);
+  float normalizedPos = mCurrentScanIndex / static_cast<float>(frames);
 
   // Clamp to valid range
   return std::max(0.0f, std::min(1.0f, normalizedPos));
@@ -439,16 +449,8 @@ float GranularEngine::getScanPosition() const {
 
 void GranularEngine::getGrainPositions(std::vector<float>& positions, int maxCount,
                                        float& minPos, float& maxPos) const {
-  // Get current buffer frame count for normalization
-  // Bounds check to prevent crash
-  float bufferFrames = 0.0f;
-  if (!mAudioBuffers.empty() && mParams.soundFile >= 0 &&
-      static_cast<size_t>(mParams.soundFile) < mAudioBuffers.size()) {
-    auto buffer = mAudioBuffers[mParams.soundFile];
-    if (buffer && buffer->frames > 0) {
-      bufferFrames = static_cast<float>(buffer->frames);
-    }
-  }
+  // Cached length of the buffer being played (see getScanPosition)
+  float bufferFrames = static_cast<float>(mCurrentBufferFrames.load(std::memory_order_relaxed));
 
   // Delegate to voice pool
   mVoicePool.getGrainPositions(positions, maxCount, bufferFrames, minPos, maxPos);

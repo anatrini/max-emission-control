@@ -27,7 +27,7 @@
 // Buffer loading helper
 namespace ec2_buffer_helper {
 inline std::shared_ptr<ec2::AudioBuffer<float>>
-loadFromMaxBuffer(const std::string& buffer_name) {
+loadFromMaxBuffer(t_object* x, const std::string& buffer_name) {
   if (buffer_name.empty()) return nullptr;
 
   auto buf_ref = buffer_ref_new(nullptr, gensym(buffer_name.c_str()));
@@ -53,13 +53,25 @@ loadFromMaxBuffer(const std::string& buffer_name) {
     return nullptr;
   }
 
+  // Grains read mono or stereo sources: keep the first two channels of larger buffers
+  long used_channels = std::min(channels, 2L);
+
   auto audio_buf = std::make_shared<ec2::AudioBuffer<float>>();
-  audio_buf->channels = static_cast<int>(channels);
+  audio_buf->channels = static_cast<int>(used_channels);
   audio_buf->frames = static_cast<int>(frames);
-  audio_buf->size = static_cast<int>(frames * channels);
+  audio_buf->size = static_cast<int>(frames * used_channels);
   audio_buf->data = new float[audio_buf->size];
 
-  std::copy(buffer_data, buffer_data + audio_buf->size, audio_buf->data);
+  if (used_channels == channels) {
+    std::copy(buffer_data, buffer_data + audio_buf->size, audio_buf->data);
+  } else {
+    for (long i = 0; i < frames; ++i) {
+      audio_buf->data[i * 2] = buffer_data[i * channels];
+      audio_buf->data[i * 2 + 1] = buffer_data[i * channels + 1];
+    }
+    object_warn(x, "buffer '%s' has %ld channels: only the first 2 are used",
+                buffer_name.c_str(), channels);
+  }
 
   buffer_unlocksamples(buffer);
   object_free(buf_ref);
@@ -67,6 +79,9 @@ loadFromMaxBuffer(const std::string& buffer_name) {
   return audio_buf;
 }
 } // namespace ec2_buffer_helper
+
+// Refresh interval of the grain display outlet while DSP is on
+static const double DISPLAY_INTERVAL_MS = 40.0;
 
 // LFO destination structure
 // Note: No limit on destinations per LFO (matches original EC2 behavior)
@@ -182,6 +197,8 @@ typedef struct _ec2 {
 
   // Visualization settings
   long grain_vis_count;  // Max number of grain positions to output (default 32, max 2048)
+  t_clock* display_clock;  // Periodic display refresh while DSP is on
+  t_qelem* display_qelem;  // Builds and outputs the display bundle on the main thread
 
   // Pre-allocated audio buffers (Priority 1 optimization)
   float** audio_buffers;      // Pre-allocated output buffers
@@ -208,6 +225,7 @@ void ec2_free(t_ec2* x);
 void ec2_assist(t_ec2* x, void* b, long m, long a, char* s);
 void ec2_dblclick(t_ec2* x);
 void ec2_showbuffer(t_ec2* x);
+void ec2_clear(t_ec2* x);
 t_max_err ec2_notify(t_ec2* x, t_symbol* s, t_symbol* msg, void* sender, void* data);
 void ec2_dsp64(t_ec2* x, t_object* dsp64, short* count, double samplerate, long maxvectorsize, long flags);
 void ec2_perform64(t_ec2* x, t_object* dsp64, double** ins, long numins, double** outs, long numouts, long sampleframes, long flags, void* userparam);
@@ -305,7 +323,7 @@ void ec2_lfo6polarity(t_ec2* x, long v);
 void ec2_lfo6duty(t_ec2* x, double v);
 
 // Spatial allocation attributes (use setter functions)
-void ec2_allocmode(t_ec2* x, long v);
+t_max_err ec2_allocmode_setter(t_ec2* x, void* attr, long argc, t_atom* argv);
 void ec2_fixedchan(t_ec2* x, long v);
 void ec2_rrstep(t_ec2* x, long v);
 void ec2_randspread(t_ec2* x, double v);
@@ -332,6 +350,8 @@ void ec2_osc_handler(t_ec2* x, t_symbol* s, long argc, t_atom* argv);
 // Helper functions
 void ec2_update_engine_params(t_ec2* x);
 void ec2_send_osc_bundle(t_ec2* x);
+void ec2_output_display(t_ec2* x);
+void ec2_display_tick(t_ec2* x);
 void ec2_parse_osc_bundle(t_ec2* x, const unsigned char* data, size_t size);
 void ec2_parse_osc_message(t_ec2* x, const unsigned char* data, size_t size);
 void ec2_get_all_parameters(t_ec2* x, std::vector<ec2::ParameterInfo>& params);
@@ -365,6 +385,7 @@ extern "C" void ext_main(void* r) {
   class_addmethod(c, (method)ec2_assist, "assist", A_CANT, 0);
   class_addmethod(c, (method)ec2_dblclick, "dblclick", A_CANT, 0);
   class_addmethod(c, (method)ec2_showbuffer, "showbuffer", A_NOTHING, 0);
+  class_addmethod(c, (method)ec2_clear, "clear", A_NOTHING, 0);
   class_addmethod(c, (method)ec2_notify, "notify", A_CANT, 0);
 
   // Basic synthesis parameters (float messages)
@@ -470,8 +491,9 @@ extern "C" void ext_main(void* r) {
   CLASS_ATTR_STYLE_LABEL(c, "mc", 0, "onoff", "Multichannel mode (set at creation only)");
   CLASS_ATTR_SAVE(c, "mc", 0);
 
-  // Spatial allocation mode attribute (structural - set at creation)
+  // Spatial allocation mode attribute (set at creation or at runtime via setter)
   CLASS_ATTR_LONG(c, "allocmode", 0, t_ec2, alloc_mode);
+  CLASS_ATTR_ACCESSORS(c, "allocmode", nullptr, ec2_allocmode_setter);
   CLASS_ATTR_FILTER_CLIP(c, "allocmode", 0, 7);
   CLASS_ATTR_LABEL(c, "allocmode", 0, "Spatial allocation mode (0-7)");
   CLASS_ATTR_SAVE(c, "allocmode", 0);
@@ -538,7 +560,7 @@ void* ec2_new(t_symbol* s, long argc, t_atom* argv) {
   x->filter_freq = 1000.0;
   x->resonance = 0.0;
   x->stereo_pan = 0.0;
-  x->scan_start = 0.5;
+  x->scan_start = 0.0;  // EC2 original default: start of the buffer
   x->scan_range = 0.5;  // EC2 original default: 0.5 (-1 to 1 range)
   x->scan_speed = 1.0;
 
@@ -595,6 +617,8 @@ void* ec2_new(t_symbol* s, long argc, t_atom* argv) {
 
   // Visualization settings
   x->grain_vis_count = 32;  // Default: output up to 32 grain positions
+  x->display_clock = (t_clock*)clock_new((t_object*)x, (method)ec2_display_tick);
+  x->display_qelem = (t_qelem*)qelem_new((t_object*)x, (method)ec2_output_display);
 
   // Pre-allocated buffers (will be allocated in dsp64)
   x->audio_buffers = nullptr;
@@ -621,7 +645,7 @@ void* ec2_new(t_symbol* s, long argc, t_atom* argv) {
       x->buffer_ref = buffer_ref_new((t_object*)x, first_arg);
 
       // Load the buffer
-      auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer(first_arg->s_name);
+      auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer((t_object*)x, first_arg->s_name);
       if (audio_buf) {
         x->engine->setAudioBuffer(audio_buf, 0);
       }
@@ -680,6 +704,11 @@ void* ec2_new(t_symbol* s, long argc, t_atom* argv) {
 void ec2_free(t_ec2* x) {
   dsp_free((t_pxobject*)x);
 
+  // Stop the display refresh first (the clock triggers the qelem)
+  clock_unset(x->display_clock);
+  object_free(x->display_clock);
+  qelem_free(x->display_qelem);
+
   // Free pre-allocated audio buffers
   if (x->audio_buffers) {
     for (long i = 0; i < x->audio_buffer_channels; ++i) {
@@ -707,7 +736,7 @@ void ec2_free(t_ec2* x) {
 void ec2_assist(t_ec2* x, void* b, long m, long a, char* s) {
   if (m == ASSIST_INLET) {
     switch (a) {
-      case 0: snprintf(s, 256, "(signal) Scan position"); break;
+      case 0: snprintf(s, 256, "(messages, signal) Parameters, scan position"); break;
       case 1: snprintf(s, 256, "(signal) Grain rate (Hz)"); break;
       case 2: snprintf(s, 256, "(signal) Playback rate"); break;
     }
@@ -766,7 +795,7 @@ void ec2_get_all_parameters(t_ec2* x, std::vector<ec2::ParameterInfo>& params) {
   params.push_back({"filterfreq_dev", "Deviations", x->filterfreq_dev, 0.0, 12000.0, "Filter freq deviation (Hz)", false});
   params.push_back({"resonance_dev", "Deviations", x->resonance_dev, 0.0, 0.5, "Resonance deviation", false});
   params.push_back({"scanstart_dev", "Deviations", x->scanstart_dev, 0.0, 0.5, "Scan start deviation", false});
-  params.push_back({"scanrange_dev", "Deviations", x->scanrange_dev, 0.0, 1.0, "Scan range deviation", false});
+  params.push_back({"scanrange_dev", "Deviations", x->scanrange_dev, 0.0, 0.5, "Scan range deviation", false});
   params.push_back({"scanspeed_dev", "Deviations", x->scanspeed_dev, 0.0, 16.0, "Scan speed deviation", false});
 
   // Spatial Allocation
@@ -788,34 +817,34 @@ void ec2_get_all_parameters(t_ec2* x, std::vector<ec2::ParameterInfo>& params) {
   params.push_back({"pendulum_decay", "Allocation", x->pendulum_decay, 0.0, 1.0, "Pendulum decay", false});
 
   // LFOs
-  params.push_back({"lfo1shape", "LFO1", (double)x->lfo1_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo1shape", "LFO1", (double)x->lfo1_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo1rate", "LFO1", x->lfo1_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo1polarity", "LFO1", (double)x->lfo1_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo1polarity", "LFO1", (double)x->lfo1_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo1duty", "LFO1", x->lfo1_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo2shape", "LFO2", (double)x->lfo2_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo2shape", "LFO2", (double)x->lfo2_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo2rate", "LFO2", x->lfo2_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo2polarity", "LFO2", (double)x->lfo2_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo2polarity", "LFO2", (double)x->lfo2_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo2duty", "LFO2", x->lfo2_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo3shape", "LFO3", (double)x->lfo3_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo3shape", "LFO3", (double)x->lfo3_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo3rate", "LFO3", x->lfo3_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo3polarity", "LFO3", (double)x->lfo3_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo3polarity", "LFO3", (double)x->lfo3_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo3duty", "LFO3", x->lfo3_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo4shape", "LFO4", (double)x->lfo4_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo4shape", "LFO4", (double)x->lfo4_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo4rate", "LFO4", x->lfo4_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo4polarity", "LFO4", (double)x->lfo4_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo4polarity", "LFO4", (double)x->lfo4_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo4duty", "LFO4", x->lfo4_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo5shape", "LFO5", (double)x->lfo5_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo5shape", "LFO5", (double)x->lfo5_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo5rate", "LFO5", x->lfo5_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo5polarity", "LFO5", (double)x->lfo5_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo5polarity", "LFO5", (double)x->lfo5_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo5duty", "LFO5", x->lfo5_duty, 0.0, 1.0, "Duty cycle", false});
 
-  params.push_back({"lfo6shape", "LFO6", (double)x->lfo6_shape, 0.0, 5.0, "Shape", true});
+  params.push_back({"lfo6shape", "LFO6", (double)x->lfo6_shape, 0.0, 4.0, "Shape", true});
   params.push_back({"lfo6rate", "LFO6", x->lfo6_rate, 0.001, 100.0, "Rate (Hz)", false});
-  params.push_back({"lfo6polarity", "LFO6", (double)x->lfo6_polarity, 0.0, 1.0, "Polarity", true});
+  params.push_back({"lfo6polarity", "LFO6", (double)x->lfo6_polarity, 0.0, 2.0, "Polarity", true});
   params.push_back({"lfo6duty", "LFO6", x->lfo6_duty, 0.0, 1.0, "Duty cycle", false});
 
   // Buffer information
@@ -862,10 +891,16 @@ void ec2_showbuffer(t_ec2* x) {
   object_free(buf_ref);
 }
 
+// Stop all active grains immediately. Deferred to the audio thread
+// (the voice pool must not be modified from the message thread)
+void ec2_clear(t_ec2* x) {
+  if (x->engine) x->engine->requestStopAllGrains();
+}
+
 t_max_err ec2_notify(t_ec2* x, t_symbol* s, t_symbol* msg, void* sender, void* data) {
   if (msg == gensym("buffer_modified") || msg == gensym("globalsymbol_binding")) {
     if (x->buffer_name && x->buffer_name != gensym("")) {
-      auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer(x->buffer_name->s_name);
+      auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer((t_object*)x, x->buffer_name->s_name);
       if (audio_buf) {
         x->engine->setAudioBuffer(audio_buf, 0);
         x->params_dirty = true;
@@ -920,6 +955,9 @@ void ec2_dsp64(t_ec2* x, t_object* dsp64, short* count, double samplerate, long 
   x->params_dirty = true;
 
   object_method(dsp64, gensym("dsp_add64"), x, ec2_perform64, 0, nullptr);
+
+  // Start the periodic display refresh
+  clock_fdelay(x->display_clock, DISPLAY_INTERVAL_MS);
 }
 
 void ec2_perform64(t_ec2* x, t_object* dsp64, double** ins, long numins, double** outs, long numouts, long sampleframes, long flags, void* userparam) {
@@ -1144,7 +1182,7 @@ void ec2_playback_dev(t_ec2* x, double v) {
 }
 
 void ec2_duration_dev(t_ec2* x, double v) {
-  x->duration_dev = std::max(0.0, std::min(500.0, v));
+  x->duration_dev = std::max(0.0, std::min(5000.0, v));
   x->params_dirty = true;
   if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
   ec2_refresh_param_window(x);
@@ -1165,14 +1203,14 @@ void ec2_pan_dev(t_ec2* x, double v) {
 }
 
 void ec2_amp_dev(t_ec2* x, double v) {
-  x->amp_dev = std::max(0.0, std::min(0.5, v));
+  x->amp_dev = std::max(0.0, std::min(24.0, v));
   x->params_dirty = true;
   if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
   ec2_refresh_param_window(x);
 }
 
 void ec2_filterfreq_dev(t_ec2* x, double v) {
-  x->filterfreq_dev = std::max(0.0, std::min(11000.0, v));
+  x->filterfreq_dev = std::max(0.0, std::min(12000.0, v));
   x->params_dirty = true;
   if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
   ec2_refresh_param_window(x);
@@ -1465,7 +1503,7 @@ int ec2_find_param_lfo_source(t_ec2* x, const std::string& param_name) {
 }
 
 // Get the effective modulation value for a parameter from its assigned LFO
-// For deviation/spatial/LFO parameters (Max-level modulation)
+// For LFO parameters (Max-level modulation)
 // Returns modulation value in range based on LFO polarity
 double ec2_get_lfo_modulation(t_ec2* x, const std::string& param_name) {
   int lfo_num = ec2_find_param_lfo_source(x, param_name);
@@ -1480,7 +1518,7 @@ double ec2_get_lfo_modulation(t_ec2* x, const std::string& param_name) {
   // Get LFO current output from engine
   // Note: We approximate by reading LFO parameters since engine doesn't expose current value
   // For accurate modulation, the engine applies LFO internally
-  // This function is used only for Max-level parameters (deviation, spatial, LFO-to-LFO)
+  // This function is used only for Max-level parameters (LFO-to-LFO)
 
   // Return depth (engine will multiply by actual LFO value at audio rate)
   return depth;
@@ -1513,6 +1551,19 @@ void ec2_get_lfo_routing_for_engine(t_ec2* x, const std::string& param_name, int
 // LFO MODULATION SYSTEM - Message Handlers
 // ==================================================================
 
+// Parameters the engine modulates (see the routing block in ec2_update_engine_params)
+static bool ec2_is_lfo_target(const std::string& param_name) {
+  static const char* targets[] = {
+    "grainrate", "async", "intermittency", "streams", "playback", "duration", "envelope",
+    "amplitude", "filterfreq", "resonance", "pan", "scanstart", "scanrange", "scanspeed",
+    "soundfile"
+  };
+  for (const char* target : targets) {
+    if (param_name == target) return true;
+  }
+  return false;
+}
+
 // Main message handler for LFO routing
 // Handles: /lfo<N>_to_<param> <depth>
 //   - depth > 0.0: connect/update LFO to parameter with given depth (0.0-1.0)
@@ -1543,6 +1594,9 @@ void ec2_lfo_map(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
     }
 
     std::string param_name = msg.substr(to_pos + 4);  // After "_to_"
+
+    // "amp" is the parameter message name, but the engine routes it as "amplitude"
+    if (param_name == "amp") param_name = "amplitude";
 
     // Require depth value
     if (argc < 1) {
@@ -1589,6 +1643,14 @@ void ec2_lfo_map(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
       return;
     }
 
+    // Reject everything else the engine does not modulate: spatial allocation
+    // parameters (not implemented) and unknown names
+    if (!ec2_is_lfo_target(param_name)) {
+      object_error((t_object*)x, "'%s' cannot be modulated by LFOs (attempted: /lfo%d_to_%s)",
+                   param_name.c_str(), lfo_num, param_name.c_str());
+      return;
+    }
+
     // If this parameter is already controlled by a DIFFERENT LFO, remove it from that LFO
     // (a parameter can only be controlled by one LFO at a time - last message wins)
     for (int i = 0; i < 6; i++) {
@@ -1615,37 +1677,6 @@ void ec2_lfo_map(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
       return;
     }
 
-    // Check for spatial allocation parameter coherence
-    if (param_name == "fixedchan" && x->alloc_mode != 0) {
-      object_warn((t_object*)x, "LFO%d connected to 'fixedchan', but allocmode is %ld (not Fixed Channel mode 0). This parameter has no effect.",
-                 lfo_num, x->alloc_mode);
-    } else if (param_name == "rrstep" && x->alloc_mode != 1) {
-      object_warn((t_object*)x, "LFO%d connected to 'rrstep', but allocmode is %ld (not Round-Robin mode 1). This parameter has no effect.",
-                 lfo_num, x->alloc_mode);
-    } else if (param_name == "randspread" && x->alloc_mode != 2) {
-      object_warn((t_object*)x, "LFO%d connected to 'randspread', but allocmode is %ld (not Random mode 2). This parameter has no effect.",
-                 lfo_num, x->alloc_mode);
-    } else if (param_name == "randspread_weighted" && x->alloc_mode != 3) {
-      object_warn((t_object*)x, "LFO%d connected to 'randspread_weighted', but allocmode is %ld (not Weighted Random mode 3). This parameter has no effect.",
-                 lfo_num, x->alloc_mode);
-    } else if (param_name == "spatialcorr" && x->alloc_mode != 2) {
-      object_warn((t_object*)x, "LFO%d connected to 'spatialcorr', but allocmode is %ld (not Random mode 2). This parameter has no effect.",
-                 lfo_num, x->alloc_mode);
-    } else if (param_name == "spatialcorr_weighted" && x->alloc_mode != 3) {
-      object_warn((t_object*)x, "LFO%d connected to 'spatialcorr_weighted', but allocmode is %ld (not Weighted Random mode 3). This parameter has no effect.",
-                 lfo_num, x->alloc_mode);
-    } else if ((param_name == "pitchmin" || param_name == "pitchmax") && x->alloc_mode != 5) {
-      object_warn((t_object*)x, "LFO%d connected to '%s', but allocmode is %ld (not Pitch-to-Space mode 5). This parameter has no effect.",
-                 lfo_num, param_name.c_str(), x->alloc_mode);
-    } else if ((param_name == "distfreqmin" || param_name == "distfreqmax") && x->alloc_mode != 7) {
-      object_warn((t_object*)x, "LFO%d connected to '%s', but allocmode is %ld (not Distance mode 7). This parameter has no effect.",
-                 lfo_num, param_name.c_str(), x->alloc_mode);
-    } else if ((param_name == "trajshape" || param_name == "trajrate" || param_name == "trajdepth") &&
-               x->alloc_mode != 6) {
-      object_warn((t_object*)x, "LFO%d connected to '%s', but allocmode is %ld (not Trajectory mode 6). This parameter has no effect.",
-                 lfo_num, param_name.c_str(), x->alloc_mode);
-    }
-
     // Add new destination
     lfo.destinations.push_back(LFODestination(param_name, depth));
     post("ec2~: LFO%d connected to %s (depth %.3f)", lfo_num, param_name.c_str(), depth);
@@ -1659,6 +1690,20 @@ void ec2_lfo_map(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
 // ==================================================================
 // SPATIAL ALLOCATION PARAMETERS (9 total - real-time messages)
 // ==================================================================
+
+// Attribute setter: without it a runtime change of allocmode would not mark
+// the parameters dirty and would reach the engine only with the next message
+t_max_err ec2_allocmode_setter(t_ec2* x, void* attr, long argc, t_atom* argv) {
+  if (!x || !x->engine) return MAX_ERR_NONE;
+
+  if (argc && argv) {
+    x->alloc_mode = std::max(0L, std::min(7L, static_cast<long>(atom_getlong(argv))));
+    x->params_dirty = true;
+    if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
+    ec2_refresh_param_window(x);
+  }
+  return MAX_ERR_NONE;
+}
 
 void ec2_fixedchan(t_ec2* x, long v) {
   x->fixed_channel = std::max(1L, std::min(16L, v));  // User-facing: 1-16
@@ -1769,6 +1814,7 @@ void ec2_weights(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
   x->channel_weights->clear();
 
   if (argc == 0) {
+    x->params_dirty = true;  // Empty list resets to uniform weights
     if (!x->suppress_osc_output) ec2_send_osc_bundle(x);
     return;
   }
@@ -1785,6 +1831,8 @@ void ec2_weights(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
     for (size_t i = 0; i < x->channel_weights->size(); i++) {
       (*x->channel_weights)[i] /= sum;
     }
+  } else {
+    x->channel_weights->clear();  // All-zero list: fall back to uniform weights
   }
 
   x->params_dirty = true;
@@ -1811,7 +1859,7 @@ t_max_err ec2_buffer_setter(t_ec2* x, void* attr, long argc, t_atom* argv) {
       // Create buffer_ref to monitor buffer~ changes
       x->buffer_ref = buffer_ref_new((t_object*)x, s);
 
-      auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer(s->s_name);
+      auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer((t_object*)x, s->s_name);
       if (audio_buf) {
         x->engine->setAudioBuffer(audio_buf, 0);
       }
@@ -1842,7 +1890,7 @@ void ec2_buffer(t_ec2* x, t_symbol* s) {
   // Create buffer_ref to monitor buffer~ changes
   x->buffer_ref = buffer_ref_new((t_object*)x, s);
 
-  auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer(s->s_name);
+  auto audio_buf = ec2_buffer_helper::loadFromMaxBuffer((t_object*)x, s->s_name);
   if (audio_buf) {
     post("ec2_buffer: loaded buffer '%s', size=%d, frames=%d, channels=%d",
          s->s_name, audio_buf->size, audio_buf->frames, audio_buf->channels);
@@ -1902,12 +1950,23 @@ void ec2_osc_handler(t_ec2* x, t_symbol* s, long argc, t_atom* argv) {
       return;
     }
 
+    // Weights list: /weights w1 w2 ... (same handler as the "weights" message)
+    if (msg == "/weights") {
+      ec2_weights(x, s, argc, argv);
+      return;
+    }
+
     // Standard parameter messages
     std::string param_name = msg.substr(1);  // Skip '/'
     if (argc > 0) {
       double value = atom_getfloat(&argv[0]);
       ec2_handle_osc_parameter(x, param_name, value);
     }
+  } else if (s && argc > 0) {
+    // Parameter names without slash and without a dedicated method (e.g. "lfo1rate 2",
+    // as sent by the parameter window): same routing as the OSC form.
+    // Unknown names are ignored by ec2_handle_osc_parameter.
+    ec2_handle_osc_parameter(x, s->s_name, atom_getfloat(&argv[0]));
   }
 }
 
@@ -1972,38 +2031,29 @@ void ec2_update_engine_params(t_ec2* x) {
   params.scanRangeDeviation = x->scanrange_dev;
   params.scanSpeedDeviation = x->scanspeed_dev;
 
-  // Spatial allocation (with LFO modulation applied)
+  // Spatial allocation (direct values - NOT modulatable by LFOs)
   params.spatial.mode = static_cast<ec2::AllocationMode>(x->alloc_mode);
   params.spatial.numChannels = x->outputs;  // CRITICAL: Set number of output channels!
 
-  // Apply LFO modulation to spatial parameters
-  // For int params: modulated_value = base_value + (int)(lfo_mod * range)
-  // For float params: modulated_value = base_value * (1.0 + lfo_mod)
-  double fixedchan_mod = ec2_get_lfo_modulation(x, "fixedchan");
-  double rrstep_mod = ec2_get_lfo_modulation(x, "rrstep");
-  double randspread_mod = ec2_get_lfo_modulation(x, "randspread");
-  double randspread_weighted_mod = ec2_get_lfo_modulation(x, "randspread_weighted");
-  double spatialcorr_mod = ec2_get_lfo_modulation(x, "spatialcorr");
-  double spatialcorr_weighted_mod = ec2_get_lfo_modulation(x, "spatialcorr_weighted");
-  double pitchmin_mod = ec2_get_lfo_modulation(x, "pitchmin");
-  double pitchmax_mod = ec2_get_lfo_modulation(x, "pitchmax");
-  double distfreqmin_mod = ec2_get_lfo_modulation(x, "distfreqmin");
-  double distfreqmax_mod = ec2_get_lfo_modulation(x, "distfreqmax");
-  double trajshape_mod = ec2_get_lfo_modulation(x, "trajshape");
-  double trajrate_mod = ec2_get_lfo_modulation(x, "trajrate");
-  double trajdepth_mod = ec2_get_lfo_modulation(x, "trajdepth");
+  // Restrict allocation to the channels that actually exist
+  // (SpatialParameters' default channel list covers all MAX_AUDIO_OUTS channels)
+  params.spatial.channelList.resize(x->outputs);
+  for (int i = 0; i < x->outputs; ++i) {
+    params.spatial.channelList[i] = i;
+  }
 
   // Convert from 1-based (user-facing) to 0-based (engine internal)
-  params.spatial.fixedChannel = (x->fixed_channel - 1) + static_cast<int>(fixedchan_mod * x->outputs);
-  params.spatial.roundRobinStep = x->rr_step + static_cast<int>(rrstep_mod * 16);
+  // Clamp to the last existing channel (fixedchan > @outputs would otherwise be silent)
+  params.spatial.fixedChannel = static_cast<int>(std::min(x->fixed_channel, x->outputs) - 1);
+  params.spatial.roundRobinStep = x->rr_step;
 
   // Select spread based on allocation mode: mode 2 uses randspread, mode 3 uses randspread_weighted
   if (x->alloc_mode == 2) {
     // Random mode: use randspread
-    params.spatial.spread = x->random_spread * (1.0 + randspread_mod);
+    params.spatial.spread = x->random_spread;
   } else if (x->alloc_mode == 3) {
     // Weighted mode: use randspread_weighted
-    params.spatial.spread = x->random_spread_weighted * (1.0 + randspread_weighted_mod);
+    params.spatial.spread = x->random_spread_weighted;
   } else {
     // Other modes: default to 0 (no spread)
     params.spatial.spread = 0.0;
@@ -2012,29 +2062,30 @@ void ec2_update_engine_params(t_ec2* x) {
   // Select spatialCorr based on allocation mode: mode 2 uses spatialcorr, mode 3 uses spatialcorr_weighted
   if (x->alloc_mode == 2) {
     // Random mode: use spatialcorr
-    params.spatial.spatialCorr = x->spatial_corr * (1.0 + spatialcorr_mod);
+    params.spatial.spatialCorr = x->spatial_corr;
   } else if (x->alloc_mode == 3) {
     // Weighted mode: use spatialcorr_weighted
-    params.spatial.spatialCorr = x->spatial_corr_weighted * (1.0 + spatialcorr_weighted_mod);
+    params.spatial.spatialCorr = x->spatial_corr_weighted;
   } else {
     // Other modes: default to 0 (no spatial correlation)
     params.spatial.spatialCorr = 0.0;
   }
 
-  params.spatial.pitchMin = x->pitch_min * (1.0 + pitchmin_mod);
-  params.spatial.pitchMax = x->pitch_max * (1.0 + pitchmax_mod);
-  params.spatial.distFreqMin = x->dist_freq_min * (1.0 + distfreqmin_mod);
-  params.spatial.distFreqMax = x->dist_freq_max * (1.0 + distfreqmax_mod);
-  params.spatial.trajShape = static_cast<ec2::TrajectoryShape>(x->traj_shape + static_cast<int>(trajshape_mod * 6));
-  params.spatial.trajRate = x->traj_rate * (1.0 + trajrate_mod);
-  params.spatial.trajDepth = x->traj_depth * (1.0 + trajdepth_mod);
+  params.spatial.pitchMin = x->pitch_min;
+  params.spatial.pitchMax = x->pitch_max;
+  params.spatial.distFreqMin = x->dist_freq_min;
+  params.spatial.distFreqMax = x->dist_freq_max;
+  params.spatial.trajShape = static_cast<ec2::TrajectoryShape>(x->traj_shape);
+  params.spatial.trajRate = x->traj_rate;
+  params.spatial.trajDepth = x->traj_depth;
   params.spatial.spiralFactor = x->spiral_factor;
   params.spatial.pendulumDecay = x->pendulum_decay;
 
   // Weighted mode: transfer channel weights if specified
+  // Channels not named in the list get weight 0 (not the uniform default)
   if (!x->channel_weights->empty()) {
-    for (size_t i = 0; i < x->channel_weights->size() && i < params.spatial.weights.size(); i++) {
-      params.spatial.weights[i] = (*x->channel_weights)[i];
+    for (size_t i = 0; i < params.spatial.weights.size(); i++) {
+      params.spatial.weights[i] = (i < x->channel_weights->size()) ? (*x->channel_weights)[i] : 0.0f;
     }
   }
 
@@ -2090,10 +2141,25 @@ void ec2_update_engine_params(t_ec2* x) {
   x->engine->updateParameters(params);
 }
 
+// Request a display update. Callable from any thread: the bundle is built and sent by
+// ec2_output_display on the main thread, the only one that touches osc_bundle_buffer
 void ec2_send_osc_bundle(t_ec2* x) {
   // Check suppress flag
   if (x->suppress_osc_output) return;
 
+  qelem_set(x->display_qelem);
+}
+
+// Clock function: refresh the display every DISPLAY_INTERVAL_MS while DSP is on
+void ec2_display_tick(t_ec2* x) {
+  if (sys_getdspobjdspstate((t_object*)x)) {
+    qelem_set(x->display_qelem);
+  }
+  clock_fdelay(x->display_clock, DISPLAY_INTERVAL_MS);
+}
+
+// Qelem function: build and output the display bundle
+void ec2_output_display(t_ec2* x) {
   // Build OSC bundle with grain visualization data (not parameters anymore)
   // Parameters are now displayed in the native UI window opened with double-click
   x->osc_bundle_buffer->clear();

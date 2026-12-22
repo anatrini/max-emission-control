@@ -33,39 +33,52 @@ void SpatialAllocator::reset() {
   mActiveCount.fill(0);
   mTrajectoryPhase = mParams.trajOffset;
   mLastRandomChannel = 0.0f;
+  mLastWeightedIndex = -1;
   mGrainCounter = 0;
 }
 
 PanningVector SpatialAllocator::allocate(const GrainMetadata& grain) {
   mGrainCounter++;
 
+  PanningVector pv;  // Silent
   switch (mParams.mode) {
     case AllocationMode::FIXED:
-      return allocateFixed(grain);
+      pv = allocateFixed(grain);
+      break;
     case AllocationMode::ROUNDROBIN:
-      return allocateRoundRobin(grain);
+      pv = allocateRoundRobin(grain);
+      break;
     case AllocationMode::RANDOM:
-      return allocateRandom(grain);
+      pv = allocateRandom(grain);
+      break;
     case AllocationMode::WEIGHTED:
-      return allocateWeighted(grain);
+      pv = allocateWeighted(grain);
+      break;
     case AllocationMode::LOADBALANCE:
-      return allocateLoadBalance(grain);
+      pv = allocateLoadBalance(grain);
+      break;
     case AllocationMode::PITCHMAP:
-      return allocatePitchmap(grain);
+      pv = allocatePitchmap(grain);
+      break;
     case AllocationMode::TRAJECTORY:
-      return allocateTrajectory(grain);
+      pv = allocateTrajectory(grain);
+      break;
     case AllocationMode::DISTANCE:
-      return allocateDistance(grain);
-    default:
-      return PanningVector();  // Silent
+      pv = allocateDistance(grain);
+      break;
   }
+
+  // Count the grain on every channel it plays on; releaseGrain() undoes exactly this
+  for (int ch = 0; ch < MAX_AUDIO_OUTS; ++ch) {
+    if (pv.gains[ch] != 0.0f) mActiveCount[ch]++;
+  }
+
+  return pv;
 }
 
-void SpatialAllocator::releaseGrain(const std::vector<int>& channels) {
-  for (int ch : channels) {
-    if (ch >= 0 && ch < MAX_AUDIO_OUTS) {
-      mActiveCount[ch] = std::max(0, mActiveCount[ch] - 1);
-    }
+void SpatialAllocator::releaseGrain(const std::array<float, MAX_AUDIO_OUTS>& gains) {
+  for (int ch = 0; ch < MAX_AUDIO_OUTS; ++ch) {
+    if (gains[ch] != 0.0f) mActiveCount[ch] = std::max(0, mActiveCount[ch] - 1);
   }
 }
 
@@ -83,11 +96,6 @@ PanningVector SpatialAllocator::allocateFixed(const GrainMetadata& grain) {
     int ch2 = std::clamp(mParams.fixedChannel2, 0, MAX_AUDIO_OUTS - 1);
     pv.gains[ch2] = 1.0f;
     pv.normalizeEnergy();
-  }
-
-  mActiveCount[ch]++;
-  if (mParams.dualChannel) {
-    mActiveCount[mParams.fixedChannel2]++;
   }
 
   return pv;
@@ -118,7 +126,6 @@ PanningVector SpatialAllocator::allocateRoundRobin(const GrainMetadata& grain) {
   // Assign to channel
   ch = std::clamp(ch, 0, MAX_AUDIO_OUTS - 1);
   pv.gains[ch] = 1.0f;
-  mActiveCount[ch]++;
 
   // Update state
   mLastChannel = nextIndex;
@@ -166,16 +173,14 @@ PanningVector SpatialAllocator::allocateRandom(const GrainMetadata& grain) {
     alpha *= mParams.spread;  // Scale by spread amount
 
     panBetweenChannels(pv, chL, chR, alpha);
-    mActiveCount[chL]++;
-    mActiveCount[chR]++;
   } else {
-    // Hard assignment
-    int idx = static_cast<int>(std::round(targetChannel));
+    // Hard assignment (floor: targetChannel is in [0, size), round would halve
+    // the first channel's probability and give 1.5x to the last one)
+    int idx = static_cast<int>(std::floor(targetChannel));
     idx = std::clamp(idx, 0, static_cast<int>(mParams.channelList.size()) - 1);
     int ch = mParams.channelList[idx];
 
     pv.gains[ch] = 1.0f;
-    mActiveCount[ch]++;
   }
 
   return pv;
@@ -222,6 +227,16 @@ PanningVector SpatialAllocator::allocateWeighted(const GrainMetadata& grain) {
     }
   }
 
+  // Spatial correlation: with probability spatialCorr stay on the previous channel.
+  // Repeating a weighted draw keeps the long-term channel proportions equal to the weights.
+  if (mParams.spatialCorr > 0.0f && mLastWeightedIndex >= 0 &&
+      mLastWeightedIndex < static_cast<int>(mParams.channelList.size()) &&
+      mParams.weights[mParams.channelList[mLastWeightedIndex]] > 0.0f &&
+      dist01(mRng) < mParams.spatialCorr) {
+    selectedIdx = mLastWeightedIndex;
+  }
+  mLastWeightedIndex = selectedIdx;
+
   int ch = mParams.channelList[selectedIdx];
 
   // Apply spread if enabled
@@ -229,11 +244,8 @@ PanningVector SpatialAllocator::allocateWeighted(const GrainMetadata& grain) {
     int chR = mParams.channelList[selectedIdx + 1];
     float alpha = mParams.spread * 0.5f;  // Gentle spread
     panBetweenChannels(pv, ch, chR, alpha);
-    mActiveCount[ch]++;
-    mActiveCount[chR]++;
   } else {
     pv.gains[ch] = 1.0f;
-    mActiveCount[ch]++;
   }
 
   return pv;
@@ -295,7 +307,6 @@ PanningVector SpatialAllocator::allocateLoadBalance(const GrainMetadata& grain) 
   }
 
   pv.gains[ch] = 1.0f;
-  mActiveCount[ch]++;
   mLastChannel = ch;
 
   return pv;
@@ -316,15 +327,19 @@ PanningVector SpatialAllocator::allocatePitchmap(const GrainMetadata& grain) {
   float pitch = grain.pitch;
   float u;
 
+  // pitchMin == pitchMax would divide by zero (NaN → invalid channel index):
+  // map to the middle of the array, as allocateDistance does.
+  // pitchMin > pitchMax stays valid (inverted mapping).
   if (mParams.pitchLogCurve) {
     // Logarithmic mapping
     float logPitch = std::log2(std::max(pitch, 1.0f));
     float logMin = std::log2(mParams.pitchMin);
     float logMax = std::log2(mParams.pitchMax);
-    u = (logPitch - logMin) / (logMax - logMin);
+    u = (logMax != logMin) ? (logPitch - logMin) / (logMax - logMin) : 0.5f;
   } else {
     // Linear mapping
-    u = (pitch - mParams.pitchMin) / (mParams.pitchMax - mParams.pitchMin);
+    u = (mParams.pitchMax != mParams.pitchMin)
+        ? (pitch - mParams.pitchMin) / (mParams.pitchMax - mParams.pitchMin) : 0.5f;
   }
 
   u = std::clamp(u, 0.0f, 1.0f);
@@ -349,10 +364,6 @@ PanningVector SpatialAllocator::allocatePitchmap(const GrainMetadata& grain) {
   float alpha = idx - std::floor(idx);
 
   panBetweenChannels(pv, chL, chR, alpha);
-  mActiveCount[chL]++;
-  if (chL != chR) {
-    mActiveCount[chR]++;
-  }
 
   return pv;
 }
@@ -388,8 +399,6 @@ PanningVector SpatialAllocator::allocateTrajectory(const GrainMetadata& grain) {
   float alpha = idx - std::floor(idx);
 
   panBetweenChannels(pv, chL, chR, alpha);
-  mActiveCount[chL]++;
-  mActiveCount[chR]++;
 
   return pv;
 }
@@ -415,10 +424,11 @@ PanningVector SpatialAllocator::allocateDistance(const GrainMetadata& grain) {
       ? std::clamp((logCentroid - logMin) / (logMax - logMin), 0.0f, 1.0f)
       : 0.5f;
 
-  // High centroid → near (distance = nearClip), low centroid → far (= farClip)
-  float distance = mParams.nearClip +
-                   (1.0f - centroidNorm) * (mParams.farClip - mParams.nearClip);
-  distance = std::clamp(distance, mParams.nearClip, mParams.farClip);
+  // High centroid → near (distance = nearClip), low centroid → far (= farClip).
+  // Exponential interpolation: the level falls by a constant number of dB per octave
+  // (40 dB over the whole range with the default near/far/attenuation).
+  float distance = mParams.nearClip *
+                   std::pow(mParams.farClip / mParams.nearClip, 1.0f - centroidNorm);
 
   // Inverse power-law attenuation: gain = (nearClip / distance)^attenuation
   float gain = 1.0f;
@@ -433,7 +443,6 @@ PanningVector SpatialAllocator::allocateDistance(const GrainMetadata& grain) {
   int ch = std::clamp(mParams.channelList[idx], 0, MAX_AUDIO_OUTS - 1);
 
   pv.gains[ch] = gain;
-  mActiveCount[ch]++;
 
   return pv;
 }
@@ -443,6 +452,13 @@ PanningVector SpatialAllocator::allocateDistance(const GrainMetadata& grain) {
 // ============================================================================
 
 void SpatialAllocator::panBetweenChannels(PanningVector& pv, int chL, int chR, float alpha) {
+  // Same channel on both sides (e.g. pitch-map at the end of its range): full gain.
+  // Without this, the second assignment overwrote the first with sin(0) = 0 (silence)
+  if (chL == chR) {
+    pv.gains[chL] = 1.0f;
+    return;
+  }
+
   // Constant-power panning
   alpha = std::clamp(alpha, 0.0f, 1.0f);
 
@@ -485,10 +501,10 @@ bool SpatialAllocator::isChannelAllowed(int ch) const {
          mParams.channelList.end();
 }
 
-float SpatialAllocator::evaluateTrajectory(float time) {
-  // Compute phase based on rate and time
-  float phase = mParams.trajOffset + mParams.trajRate * time;
-  phase = std::fmod(phase, 1.0f);  // Wrap to [0, 1]
+float SpatialAllocator::evaluateTrajectory(double time) {
+  // Compute phase based on rate and time (in double: time grows without bound)
+  float phase = static_cast<float>(
+      std::fmod(mParams.trajOffset + mParams.trajRate * time, 1.0));  // Wrap to [0, 1]
 
   float pos = 0.0f;
 
