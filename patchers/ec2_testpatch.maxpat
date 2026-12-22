@@ -3,14 +3,25 @@
         "fileversion": 1,
         "appversion": {
             "major": 9,
-            "minor": 1,
-            "revision": 3,
+            "minor": 2,
+            "revision": 2,
             "architecture": "x64",
             "modernui": 1
         },
         "classnamespace": "box",
-        "rect": [ 42.0, 108.0, 595.0, 788.0 ],
+        "rect": [ 125.0, 109.0, 595.0, 788.0 ],
         "boxes": [
+            {
+                "box": {
+                    "id": "obj-7",
+                    "maxclass": "newobj",
+                    "numinlets": 2,
+                    "numoutlets": 1,
+                    "outlettype": [ "multichannelsignal" ],
+                    "patching_rect": [ 23.0, 484.0, 140.0, 22.0 ],
+                    "text": "mc.stereo~ @autogain 1"
+                }
+            },
             {
                 "box": {
                     "id": "obj-8",
@@ -22,8 +33,8 @@
                         "fileversion": 1,
                         "appversion": {
                             "major": 9,
-                            "minor": 1,
-                            "revision": 3,
+                            "minor": 2,
+                            "revision": 2,
                             "architecture": "x64",
                             "modernui": 1
                         },
@@ -210,19 +221,19 @@
                     "numoutlets": 1,
                     "outlettype": [ "" ],
                     "patching_rect": [ 196.0, 328.0, 248.0, 174.0 ],
-                    "text": "/grain_count : 2.,\n/grain_start : 0.225256,\n/grain_end : 0.283253,\n/scan_position : 0.247274,\n/grain_positions : [0.251752, 0.248228, -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1.],\n/grain_min_pos : 0.248228,\n/grain_max_pos : 0.251752"
+                    "text": "/grain_count : 0.,\n/grain_start : 1.,\n/grain_end : 1.,\n/scan_position : 0.194662,\n/grain_positions : [-1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1.],\n/grain_min_pos : 0.,\n/grain_max_pos : 0."
                 }
             },
             {
                 "box": {
                     "id": "obj-5",
-                    "lastchannelcount": 4,
+                    "lastchannelcount": 8,
                     "maxclass": "mc.live.gain~",
                     "numinlets": 1,
                     "numoutlets": 4,
                     "outlettype": [ "multichannelsignal", "", "float", "list" ],
                     "parameter_enable": 1,
-                    "patching_rect": [ 23.0, 320.0, 48.0, 136.0 ],
+                    "patching_rect": [ 23.0, 320.0, 97.0, 135.0 ],
                     "saved_attribute_attributes": {
                         "valueof": {
                             "parameter_longname": "mc.live.gain~",
@@ -258,8 +269,8 @@
                         "fileversion": 1,
                         "appversion": {
                             "major": 9,
-                            "minor": 1,
-                            "revision": 3,
+                            "minor": 2,
+                            "revision": 2,
                             "architecture": "x64",
                             "modernui": 1
                         },
@@ -349,26 +360,26 @@
                     "outlettype": [ "multichannelsignal", "" ],
                     "patching_rect": [ 23.0, 269.0, 192.0, 22.0 ],
                     "saved_object_attributes": {
-                        "allocmode": 6,
+                        "allocmode": 1,
                         "buffer": "emission",
                         "max_count": 32,
                         "mc": 1,
-                        "outputs": 4,
+                        "outputs": 8,
                         "soundfile": 0
                     },
-                    "text": "ec2~ emission @outputs 4 @mc 1"
+                    "text": "ec2~ emission @outputs 8 @mc 1"
                 }
             },
             {
                 "box": {
-                    "attr": "buffer",
+                    "attr": "allocmode",
                     "id": "obj-4",
                     "maxclass": "attrui",
                     "numinlets": 1,
                     "numoutlets": 1,
                     "outlettype": [ "" ],
                     "parameter_enable": 0,
-                    "patching_rect": [ 179.0, 188.0, 187.0, 22.0 ]
+                    "patching_rect": [ 183.0, 163.0, 187.0, 22.0 ]
                 }
             },
             {
@@ -399,7 +410,7 @@
                     "maxclass": "newobj",
                     "numinlets": 1,
                     "numoutlets": 0,
-                    "patching_rect": [ 23.0, 500.0, 54.0, 22.0 ],
+                    "patching_rect": [ 23.0, 530.0, 54.0, 22.0 ],
                     "text": "mc.dac~"
                 }
             }
@@ -440,7 +451,7 @@
             },
             {
                 "patchline": {
-                    "destination": [ "obj-2", 0 ],
+                    "destination": [ "obj-7", 0 ],
                     "source": [ "obj-5", 0 ]
                 }
             },
@@ -448,6 +459,12 @@
                 "patchline": {
                     "destination": [ "obj-57", 0 ],
                     "source": [ "obj-58", 0 ]
+                }
+            },
+            {
+                "patchline": {
+                    "destination": [ "obj-2", 0 ],
+                    "source": [ "obj-7", 0 ]
                 }
             },
             {
